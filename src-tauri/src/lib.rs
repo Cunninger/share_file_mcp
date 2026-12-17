@@ -74,8 +74,11 @@ pub fn run() {
                 ],
             )?;
 
+            let tray_icon =
+                tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))?;
             let tray_read_only_item = read_only_item.clone();
-            let mut tray_builder = TrayIconBuilder::new()
+            TrayIconBuilder::new()
+                .icon_templated(tray_icon)
                 .menu(&menu)
                 .tooltip("Share File MCP")
                 .on_menu_event(move |app, event| match event.id().as_ref() {
@@ -95,7 +98,8 @@ pub fn run() {
                         }
                     }
                     "disconnect" => {
-                        app.state::<tunnel::TunnelManager>().stop();
+                        let status = app.state::<tunnel::TunnelManager>().stop();
+                        let _ = app.emit("tunnel-changed", status);
                     }
                     "quit" => {
                         app.state::<ExitState>().0.store(true, Ordering::SeqCst);
@@ -104,11 +108,8 @@ pub fn run() {
                         app.exit(0);
                     }
                     _ => {}
-                });
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
-            }
-            tray_builder.build(app)?;
+                })
+                .build(app)?;
 
             app.manage(ReadOnlyTrayItem(read_only_item));
             app.manage(tunnel::TunnelManager::new(

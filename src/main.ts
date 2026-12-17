@@ -2,48 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 
-const folderList = document.querySelector<HTMLUListElement>("#folder-list")!;
-const addFolderButton = document.querySelector<HTMLButtonElement>("#add-folder")!;
-const readOnlyToggle = document.querySelector<HTMLButtonElement>("#readonly-toggle")!;
-const readOnlyPill = document.querySelector<HTMLElement>("#readonly-pill")!;
-const message = document.querySelector<HTMLElement>("#message")!;
-const endpoint = document.querySelector<HTMLElement>("#endpoint")!;
-const accessKey = document.querySelector<HTMLElement>("#access-key")!;
-const toggleKeyButton = document.querySelector<HTMLButtonElement>("#toggle-key")!;
-const copyKeyButton = document.querySelector<HTMLButtonElement>("#copy-key")!;
-const rotateKeyButton = document.querySelector<HTMLButtonElement>("#rotate-key")!;
-const tunnelStatusLabel = document.querySelector<HTMLElement>("#tunnel-status")!;
-const remoteAddress = document.querySelector<HTMLElement>("#remote-address")!;
-const remoteEndpoint = document.querySelector<HTMLElement>("#remote-endpoint")!;
-const tunnelError = document.querySelector<HTMLElement>("#tunnel-error")!;
-const startHostedTunnelButton = document.querySelector<HTMLButtonElement>("#start-hosted-tunnel")!;
-const startCfQuickButton = document.querySelector<HTMLButtonElement>("#start-cf-quick-tunnel")!;
-const cfNamedForm = document.querySelector<HTMLFormElement>("#cf-named-form")!;
-const startCfNamedButton = document.querySelector<HTMLButtonElement>("#start-cf-named-tunnel")!;
-const cfDomainInput = document.querySelector<HTMLInputElement>("#cf-domain")!;
-const cfTokenInput = document.querySelector<HTMLInputElement>("#cf-token")!;
-const stopTunnelButton = document.querySelector<HTMLButtonElement>("#stop-tunnel")!;
-const selfHostedForm = document.querySelector<HTMLFormElement>("#self-hosted-form")!;
-const startSelfHostedButton = selfHostedForm.querySelector<HTMLButtonElement>("button[type=submit]")!;
-const copyRemoteEndpointButton = document.querySelector<HTMLButtonElement>("#copy-remote-endpoint")!;
-const sshHostInput = document.querySelector<HTMLInputElement>("#ssh-host")!;
-const sshUserInput = document.querySelector<HTMLInputElement>("#ssh-user")!;
-const sshPortInput = document.querySelector<HTMLInputElement>("#ssh-port")!;
-const remotePortInput = document.querySelector<HTMLInputElement>("#remote-port")!;
-const publicDomainInput = document.querySelector<HTMLInputElement>("#public-domain")!;
-const caddyConfig = document.querySelector<HTMLElement>("#caddy-config")!;
-const oauthClientList = document.querySelector<HTMLUListElement>("#oauth-client-list")!;
-const revokeAllOAuthButton = document.querySelector<HTMLButtonElement>("#revoke-all-oauth")!;
-const requestLogList = document.querySelector<HTMLUListElement>("#request-log-list")!;
-const refreshLogsButton = document.querySelector<HTMLButtonElement>("#refresh-logs")!;
-const clearLogsButton = document.querySelector<HTMLButtonElement>("#clear-logs")!;
-
-let revealedKey = "";
-let keyIsVisible = false;
-let readOnlyMode = false;
-let tunnelConnected = false;
-let tunnelBusy = false;
-let oauthActionBusy = false;
+type TabId = "folders" | "tunnel" | "security";
+type SheetId = "cf" | "ssh";
 
 type TunnelStatus = {
   connected: boolean;
@@ -85,16 +45,295 @@ type RequestLogEntry = {
   status: number;
 };
 
-function showMessage(text: string, isError = false) {
+const IS_TAURI_RUNTIME = "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
+const BROWSER_DEMO_PARAMS = !IS_TAURI_RUNTIME ? new URLSearchParams(window.location.search) : null;
+const IS_BROWSER_DEMO = !IS_TAURI_RUNTIME && BROWSER_DEMO_PARAMS?.get("demo") === "1";
+
+const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".tab-pill[data-tab]"));
+const tabPanels: Record<TabId, HTMLElement> = {
+  folders: document.querySelector<HTMLElement>("#panel-folders")!,
+  tunnel: document.querySelector<HTMLElement>("#panel-tunnel")!,
+  security: document.querySelector<HTMLElement>("#panel-security")!,
+};
+
+const liveDot = document.querySelector<HTMLElement>("#live-dot")!;
+const message = document.querySelector<HTMLElement>("#message")!;
+const endpointCard = document.querySelector<HTMLElement>("#endpoint-card")!;
+const localEndpointTrigger = document.querySelector<HTMLButtonElement>("#local-endpoint-trigger")!;
+const localActions = document.querySelector<HTMLElement>("#local-actions")!;
+const openTunnelTabButton = document.querySelector<HTMLButtonElement>("#open-tunnel-tab")!;
+const copyLocalEndpointButton = document.querySelector<HTMLButtonElement>("#copy-local-endpoint")!;
+const endpoint = document.querySelector<HTMLElement>("#endpoint")!;
+const tunnelStatusLabel = document.querySelector<HTMLElement>("#tunnel-status")!;
+const remoteAddress = document.querySelector<HTMLElement>("#remote-address")!;
+const remoteEndpoint = document.querySelector<HTMLElement>("#remote-endpoint")!;
+const copyDirectEndpointButton = document.querySelector<HTMLButtonElement>("#copy-direct-endpoint")!;
+const copyRemoteEndpointButton = document.querySelector<HTMLButtonElement>("#copy-remote-endpoint")!;
+const stopTunnelButton = document.querySelector<HTMLButtonElement>("#stop-tunnel")!;
+
+const folderList = document.querySelector<HTMLUListElement>("#folder-list")!;
+const addFolderButton = document.querySelector<HTMLButtonElement>("#add-folder")!;
+const readOnlyToggle = document.querySelector<HTMLButtonElement>("#readonly-toggle")!;
+const permissionRow = readOnlyToggle.closest<HTMLElement>(".permission-row")!;
+
+const tunnelErrorBar = document.querySelector<HTMLElement>("#tunnel-error-bar")!;
+const tunnelError = document.querySelector<HTMLElement>("#tunnel-error")!;
+const startCfQuickButton = document.querySelector<HTMLButtonElement>("#start-cf-quick-tunnel")!;
+const startHostedTunnelButton = document.querySelector<HTMLButtonElement>("#start-hosted-tunnel")!;
+const openCfSheetButton = document.querySelector<HTMLButtonElement>("#open-cf-sheet")!;
+const openSshSheetButton = document.querySelector<HTMLButtonElement>("#open-ssh-sheet")!;
+const quickCfNamedButton = document.querySelector<HTMLButtonElement>("#quick-cf-named")!;
+const quickSelfHostedButton = document.querySelector<HTMLButtonElement>("#quick-self-hosted")!;
+const cfNamedSummary = document.querySelector<HTMLElement>("#cf-named-summary")!;
+const selfHostedSummary = document.querySelector<HTMLElement>("#self-hosted-summary")!;
+
+const activeProviderPills: Record<string, HTMLElement> = {
+  "Cloudflare 临时隧道": document.querySelector<HTMLElement>("#active-cf-quick")!,
+  "localhost.run": document.querySelector<HTMLElement>("#active-hosted")!,
+  "Cloudflare 固定域名": document.querySelector<HTMLElement>("#active-cf-named")!,
+  "自备服务器": document.querySelector<HTMLElement>("#active-self-hosted")!,
+};
+
+const sheetBackdrops: Record<SheetId, HTMLElement> = {
+  cf: document.querySelector<HTMLElement>("#sheet-cf")!,
+  ssh: document.querySelector<HTMLElement>("#sheet-ssh")!,
+};
+const cfSheetError = document.querySelector<HTMLElement>("#cf-sheet-error")!;
+const sshSheetError = document.querySelector<HTMLElement>("#ssh-sheet-error")!;
+
+const cfNamedForm = document.querySelector<HTMLFormElement>("#cf-named-form")!;
+const startCfNamedButton = document.querySelector<HTMLButtonElement>("#start-cf-named-tunnel")!;
+const cfDomainInput = document.querySelector<HTMLInputElement>("#cf-domain")!;
+const cfTokenInput = document.querySelector<HTMLInputElement>("#cf-token")!;
+
+const selfHostedForm = document.querySelector<HTMLFormElement>("#self-hosted-form")!;
+const startSelfHostedButton = document.querySelector<HTMLButtonElement>("#start-self-hosted-tunnel")!;
+const sshHostInput = document.querySelector<HTMLInputElement>("#ssh-host")!;
+const sshUserInput = document.querySelector<HTMLInputElement>("#ssh-user")!;
+const sshPortInput = document.querySelector<HTMLInputElement>("#ssh-port")!;
+const remotePortInput = document.querySelector<HTMLInputElement>("#remote-port")!;
+const publicDomainInput = document.querySelector<HTMLInputElement>("#public-domain")!;
+const caddyConfig = document.querySelector<HTMLElement>("#caddy-config")!;
+const copyCaddyConfigButton = document.querySelector<HTMLButtonElement>("#copy-caddy-config")!;
+
+const accessKey = document.querySelector<HTMLElement>("#access-key")!;
+const toggleKeyButton = document.querySelector<HTMLButtonElement>("#toggle-key")!;
+const copyKeyButton = document.querySelector<HTMLButtonElement>("#copy-key")!;
+const rotateKeyButton = document.querySelector<HTMLButtonElement>("#rotate-key")!;
+
+const oauthClientList = document.querySelector<HTMLUListElement>("#oauth-client-list")!;
+const revokeAllOAuthButton = document.querySelector<HTMLButtonElement>("#revoke-all-oauth")!;
+const requestLogList = document.querySelector<HTMLUListElement>("#request-log-list")!;
+const refreshLogsButton = document.querySelector<HTMLButtonElement>("#refresh-logs")!;
+const clearLogsButton = document.querySelector<HTMLButtonElement>("#clear-logs")!;
+
+const MASKED_ACCESS_KEY = "••••••••••••••••••••";
+const DEMO_ACCESS_KEY = "sfmcp_live_9k3vQ8mN2xR7pL4wT6yH";
+
+let currentLocalEndpoint = "";
+let activeProvider: string | null = null;
+let revealedKey = "";
+let keyIsVisible = false;
+let readOnlyMode = false;
+let tunnelConnected = false;
+let tunnelBusy = false;
+let oauthActionBusy = false;
+let cfHasSavedToken = false;
+let cfSavedDomain = "";
+let selfHostedSaved: SelfHostedConfig = {
+  sshHost: "",
+  sshUser: "",
+  sshPort: 22,
+  domain: "",
+  remotePort: 18273,
+};
+let activeSheet: SheetId | null = null;
+let currentTab: TabId = "folders";
+let messageResetTimer: number | undefined;
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function createFolderSvg(size = 18, withPlus = false): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.6");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  const folderPath = document.createElementNS(SVG_NS, "path");
+  folderPath.setAttribute(
+    "d",
+    "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z",
+  );
+  svg.append(folderPath);
+
+  if (withPlus) {
+    const plusPath = document.createElementNS(SVG_NS, "path");
+    plusPath.setAttribute("d", "M12 10.5v6M9 13.5h6");
+    svg.append(plusPath);
+  }
+  return svg;
+}
+
+function getFolderBasename(fullPath: string): string {
+  const trimmed = fullPath.replace(/[/\\]+$/, "");
+  const parts = trimmed.split(/[/\\]/).filter(Boolean);
+  return parts[parts.length - 1] || fullPath;
+}
+
+function formatCompactLocalUrl(url: string): string {
+  return url.replace(/^https?:\/\//i, "");
+}
+
+async function copyToClipboard(text: string): Promise<void> {
+  if (!text) return;
+  if (IS_BROWSER_DEMO) {
+    await navigator.clipboard?.writeText(text);
+    return;
+  }
+  await writeText(text);
+}
+
+async function ensureAccessKey(): Promise<string> {
+  revealedKey ||= IS_BROWSER_DEMO
+    ? DEMO_ACCESS_KEY
+    : await invoke<string>("get_access_key");
+  return revealedKey;
+}
+
+function switchTab(nextTab: TabId) {
+  currentTab = nextTab;
+  for (const btn of tabButtons) {
+    const isTarget = btn.dataset.tab === nextTab;
+    btn.classList.toggle("is-active", isTarget);
+    btn.setAttribute("aria-selected", String(isTarget));
+  }
+  (Object.keys(tabPanels) as TabId[]).forEach((id) => {
+    tabPanels[id].hidden = id !== nextTab;
+  });
+  openTunnelTabButton.hidden = currentTab === "tunnel";
+}
+
+function openSheet(sheet: SheetId) {
+  closeSheet();
+  if (sheet === "cf") {
+    applyCloudflareNamedConfigView({
+      domain: cfSavedDomain,
+      hasToken: cfHasSavedToken,
+    });
+    cfTokenInput.value = "";
+  } else {
+    applySelfHostedConfigView(selfHostedSaved);
+  }
+
+  activeSheet = sheet;
+  cfSheetError.hidden = true;
+  cfSheetError.textContent = "";
+  sshSheetError.hidden = true;
+  sshSheetError.textContent = "";
+  sheetBackdrops[sheet].hidden = false;
+
+  const emptyRequiredInput = Array.from(
+    sheetBackdrops[sheet].querySelectorAll<HTMLInputElement>("input[required]"),
+  ).find((input) => !input.value.trim());
+  if (emptyRequiredInput) {
+    window.requestAnimationFrame(() => {
+      emptyRequiredInput.focus();
+    });
+  }
+}
+
+function closeSheet() {
+  if (!activeSheet) return;
+  const closingSheet = activeSheet;
+  sheetBackdrops[closingSheet].hidden = true;
+  activeSheet = null;
+  if (!IS_BROWSER_DEMO) {
+    if (closingSheet === "cf") {
+      void refreshCloudflareNamedConfig();
+    } else {
+      void refreshSelfHostedConfig();
+    }
+  }
+}
+
+function showMessage(text: string, isError = false, persistent = false) {
+  if (messageResetTimer !== undefined) {
+    window.clearTimeout(messageResetTimer);
+    messageResetTimer = undefined;
+  }
+
   message.textContent = text;
   message.dataset.state = isError ? "error" : "";
+  message.dataset.highlight = !persistent && !isError ? "true" : "";
+  liveDot.dataset.state = isError ? "error" : "";
+
+  if (!persistent && !isError) {
+    messageResetTimer = window.setTimeout(() => {
+      message.textContent = "运行中";
+      message.dataset.highlight = "";
+      message.dataset.state = "";
+      liveDot.dataset.state = "";
+    }, 2600);
+  }
+}
+
+function syncEndpointDisplay() {
+  const isRemoteActive = tunnelConnected && Boolean(remoteEndpoint.textContent);
+  endpointCard.dataset.connected = String(isRemoteActive);
+  localActions.hidden = isRemoteActive;
+  remoteAddress.hidden = !isRemoteActive;
+
+  if (currentLocalEndpoint) {
+    endpoint.textContent = isRemoteActive
+      ? formatCompactLocalUrl(currentLocalEndpoint)
+      : currentLocalEndpoint;
+  }
+}
+
+function setTunnelErrorText(errorText: string | null) {
+  const clean = (errorText ?? "").trim();
+  tunnelError.textContent = clean;
+  tunnelErrorBar.hidden = clean.length === 0;
+
+  if (activeSheet === "cf") {
+    cfSheetError.textContent = clean;
+    cfSheetError.hidden = clean.length === 0;
+  } else if (activeSheet === "ssh") {
+    sshSheetError.textContent = clean;
+    sshSheetError.hidden = clean.length === 0;
+  }
 }
 
 function renderReadOnlyMode(enabled: boolean) {
   readOnlyMode = enabled;
   readOnlyToggle.setAttribute("aria-checked", String(enabled));
-  readOnlyPill.textContent = enabled ? "开启" : "关闭";
-  readOnlyPill.dataset.active = String(enabled);
+  permissionRow.dataset.readonly = String(enabled);
+}
+
+async function handleChooseFolder() {
+  addFolderButton.disabled = true;
+  showMessage("请选择要授权的文件夹", false, true);
+  try {
+    const folders = IS_BROWSER_DEMO
+      ? [
+          "/Users/kingston/Documents/Specs",
+          "/Users/kingston/Developer/share-notes",
+          "/Users/kingston/Desktop/Design-Assets",
+        ]
+      : await invoke<string[]>("choose_authorized_directory");
+    renderFolders(folders);
+    showMessage("已更新文件夹授权");
+  } catch (error) {
+    showMessage(String(error), true);
+  } finally {
+    addFolderButton.disabled = false;
+  }
 }
 
 function renderFolders(folders: string[]) {
@@ -102,35 +341,66 @@ function renderFolders(folders: string[]) {
 
   if (folders.length === 0) {
     const empty = document.createElement("li");
-    empty.className = "empty-state";
-    empty.textContent = "还没有授权文件夹";
+    empty.className = "empty-state-folder";
+
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "empty-folder-icon";
+    iconWrap.append(createFolderSvg(22, true));
+
+    const title = document.createElement("p");
+    title.className = "empty-title";
+    title.textContent = "还没有授权文件夹";
+
+    const desc = document.createElement("p");
+    desc.className = "empty-desc";
+    desc.textContent = "添加后 AI 仅能访问列表内的目录";
+
+    const action = document.createElement("button");
+    action.className = "pill-btn pill-secondary";
+    action.type = "button";
+    action.textContent = "添加文件夹";
+    action.addEventListener("click", () => {
+      void handleChooseFolder();
+    });
+
+    empty.append(iconWrap, title, desc, action);
     folderList.append(empty);
     return;
   }
 
   for (const path of folders) {
     const row = document.createElement("li");
-    row.className = "folder-row";
+    row.className = "list-row folder-row";
 
     const icon = document.createElement("span");
-    icon.className = "folder-icon";
-    icon.setAttribute("aria-hidden", "true");
-    icon.textContent = "▰";
+    icon.className = "row-icon";
+    icon.append(createFolderSvg(18, false));
 
-    const name = document.createElement("span");
-    name.className = "folder-path";
-    name.textContent = path;
-    name.title = path;
+    const copy = document.createElement("div");
+    copy.className = "row-copy";
+
+    const basename = document.createElement("span");
+    basename.className = "row-title";
+    basename.textContent = getFolderBasename(path);
+
+    const fullPath = document.createElement("span");
+    fullPath.className = "row-subtitle folder-path-sub mono";
+    fullPath.textContent = path;
+    fullPath.title = path;
+
+    copy.append(basename, fullPath);
 
     const removeButton = document.createElement("button");
-    removeButton.className = "icon-button";
+    removeButton.className = "pill-btn row-hover-btn";
     removeButton.type = "button";
     removeButton.textContent = "移除";
     removeButton.setAttribute("aria-label", `移除授权文件夹 ${path}`);
     removeButton.addEventListener("click", async () => {
       removeButton.disabled = true;
       try {
-        const updatedFolders = await invoke<string[]>("remove_authorized_directory", { path });
+        const updatedFolders = IS_BROWSER_DEMO
+          ? folders.filter((item) => item !== path)
+          : await invoke<string[]>("remove_authorized_directory", { path });
         renderFolders(updatedFolders);
         showMessage("已移除文件夹授权");
       } catch (error) {
@@ -139,28 +409,80 @@ function renderFolders(folders: string[]) {
       }
     });
 
-    row.append(icon, name, removeButton);
+    row.append(icon, copy, removeButton);
     folderList.append(row);
   }
 }
 
-function renderTunnelStatus(status: TunnelStatus) {
-  tunnelConnected = status.connected;
-  tunnelStatusLabel.textContent = status.connected ? "已连接" + (status.provider ? " · " + status.provider : "") : "未连接";
-  tunnelStatusLabel.dataset.state = status.connected ? "connected" : "";
-  remoteAddress.hidden = !status.endpoint;
-  remoteEndpoint.textContent = status.endpoint ?? "";
-  tunnelError.textContent = status.error ?? "";
-  updateTunnelButtons();
+function updateCustomProviderSummaries() {
+  const cfConfigured = Boolean(cfSavedDomain.trim()) && cfHasSavedToken;
+  if (cfConfigured) {
+    cfNamedSummary.textContent = `${cfSavedDomain} · 已保存 Tunnel Token`;
+  } else if (cfSavedDomain.trim()) {
+    cfNamedSummary.textContent = `${cfSavedDomain} · 待填入 Tunnel Token`;
+  } else {
+    cfNamedSummary.textContent = "绑定 Cloudflare Zero Trust 固定域名与 Tunnel Token";
+  }
+
+  const sshConfigured = Boolean(
+    selfHostedSaved.sshHost.trim() &&
+      selfHostedSaved.sshUser.trim() &&
+      selfHostedSaved.domain.trim(),
+  );
+  if (sshConfigured) {
+    selfHostedSummary.textContent = `${selfHostedSaved.sshUser}@${selfHostedSaved.sshHost} → ${selfHostedSaved.domain}`;
+  } else {
+    selfHostedSummary.textContent = "通过自有服务器 SSH 远程转发与 Caddy 反代提供固定域名";
+  }
+
+  const cfIsActive = tunnelConnected && activeProvider === "Cloudflare 固定域名";
+  const sshIsActive = tunnelConnected && activeProvider === "自备服务器";
+  quickCfNamedButton.hidden = !cfConfigured || cfIsActive;
+  quickSelfHostedButton.hidden = !sshConfigured || sshIsActive;
 }
 
 function updateTunnelButtons() {
   const disableConnect = tunnelBusy || tunnelConnected;
-  startHostedTunnelButton.disabled = disableConnect;
+
+  const cfQuickActive = tunnelConnected && activeProvider === "Cloudflare 临时隧道";
+  const hostedActive = tunnelConnected && activeProvider === "localhost.run";
+
+  startCfQuickButton.hidden = cfQuickActive;
+  startHostedTunnelButton.hidden = hostedActive;
+
   startCfQuickButton.disabled = disableConnect;
+  startHostedTunnelButton.disabled = disableConnect;
   startCfNamedButton.disabled = disableConnect;
   startSelfHostedButton.disabled = disableConnect;
+  quickCfNamedButton.disabled = disableConnect;
+  quickSelfHostedButton.disabled = disableConnect;
   stopTunnelButton.disabled = tunnelBusy;
+
+  for (const [providerName, pill] of Object.entries(activeProviderPills)) {
+    pill.hidden = !(tunnelConnected && activeProvider === providerName);
+  }
+
+  updateCustomProviderSummaries();
+}
+
+function renderTunnelStatus(status: TunnelStatus) {
+  tunnelConnected = status.connected;
+  activeProvider = status.connected ? status.provider : null;
+
+  if (status.connected) {
+    tunnelStatusLabel.textContent = status.provider
+      ? `公网已连通 · ${status.provider}`
+      : "公网已连通";
+    tunnelStatusLabel.dataset.state = "connected";
+  } else {
+    tunnelStatusLabel.textContent = "仅本机访问 · 同一台 Mac 上的 AI 客户端可直接连接";
+    tunnelStatusLabel.dataset.state = "";
+  }
+
+  remoteEndpoint.textContent = status.endpoint ?? "";
+  syncEndpointDisplay();
+  setTunnelErrorText(status.error);
+  updateTunnelButtons();
 }
 
 function updateCaddyConfig() {
@@ -175,40 +497,41 @@ function renderOAuthClients(clients: OAuthClientSummary[]) {
 
   if (clients.length === 0) {
     const empty = document.createElement("li");
-    empty.className = "empty-state compact-empty";
-    empty.textContent = "暂无已授权的 OAuth 客户端";
+    empty.className = "empty-row";
+    empty.textContent = "暂无通过浏览器授权的云端客户端";
     oauthClientList.append(empty);
     return;
   }
 
   for (const client of clients) {
     const row = document.createElement("li");
-    row.className = "oauth-client-row";
+    row.className = "list-row oauth-client-row";
 
-    const info = document.createElement("div");
-    info.className = "oauth-client-info";
+    const copy = document.createElement("div");
+    copy.className = "row-copy";
 
-    const primary = document.createElement("div");
-    primary.className = "oauth-client-primary";
+    const metaLine = document.createElement("div");
+    metaLine.className = "oauth-meta-line";
 
     const name = document.createElement("span");
     name.className = "oauth-client-name";
     name.textContent = client.clientName || "未命名客户端";
 
     const shortId = document.createElement("code");
-    shortId.className = "oauth-client-id";
-    shortId.textContent = client.clientId.slice(0, 10) + "…";
+    shortId.className = "oauth-client-id mono";
+    shortId.textContent =
+      client.clientId.length > 12 ? `${client.clientId.slice(0, 10)}…` : client.clientId;
     shortId.title = client.clientId;
 
-    const badge = document.createElement("span");
-    badge.className = "session-badge";
-    badge.textContent = `${client.activeSessions} 个有效授权`;
+    const sessionInfo = document.createElement("span");
+    sessionInfo.className = "oauth-session-text";
+    sessionInfo.textContent = `${client.activeSessions} 个活跃会话`;
 
-    primary.append(name, shortId, badge);
-    info.append(primary);
+    metaLine.append(name, shortId, sessionInfo);
+    copy.append(metaLine);
 
     const revokeButton = document.createElement("button");
-    revokeButton.className = "icon-button";
+    revokeButton.className = "pill-btn row-hover-btn";
     revokeButton.type = "button";
     revokeButton.textContent = "撤销";
     revokeButton.disabled = oauthActionBusy;
@@ -218,10 +541,15 @@ function renderOAuthClients(clients: OAuthClientSummary[]) {
       revokeButton.disabled = true;
       revokeAllOAuthButton.disabled = true;
       try {
-        await invoke<boolean>("revoke_oauth_client", { clientId: client.clientId });
-        oauthActionBusy = false;
-        await refreshOAuthClients();
-        showMessage("已撤销 OAuth 客户端授权");
+        if (IS_BROWSER_DEMO) {
+          oauthActionBusy = false;
+          renderOAuthClients(clients.filter((item) => item.clientId !== client.clientId));
+        } else {
+          await invoke<boolean>("revoke_oauth_client", { clientId: client.clientId });
+          oauthActionBusy = false;
+          await refreshOAuthClients();
+        }
+        showMessage("已撤销客户端授权");
       } catch (error) {
         oauthActionBusy = false;
         revokeButton.disabled = false;
@@ -229,15 +557,21 @@ function renderOAuthClients(clients: OAuthClientSummary[]) {
       }
     });
 
-    row.append(info, revokeButton);
+    row.append(copy, revokeButton);
     oauthClientList.append(row);
   }
 }
 
-function formatLogTimestamp(unixSeconds: number): string {
+function formatLogTimeShort(unixSeconds: number): string {
   const date = new Date(unixSeconds * 1000);
   const pad = (value: number) => String(value).padStart(2, "0");
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function formatLogTimeFull(unixSeconds: number): string {
+  const date = new Date(unixSeconds * 1000);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${formatLogTimeShort(unixSeconds)}`;
 }
 
 function getStatusGroup(status: number): "ok" | "warn" | "err" {
@@ -252,7 +586,7 @@ function renderRequestLogs(entries: RequestLogEntry[]) {
 
   if (entries.length === 0) {
     const empty = document.createElement("li");
-    empty.className = "empty-state compact-empty";
+    empty.className = "empty-row";
     empty.textContent = "暂无请求记录";
     requestLogList.append(empty);
     return;
@@ -264,7 +598,8 @@ function renderRequestLogs(entries: RequestLogEntry[]) {
 
     const time = document.createElement("span");
     time.className = "log-time";
-    time.textContent = formatLogTimestamp(entry.timestamp);
+    time.textContent = formatLogTimeShort(entry.timestamp);
+    time.title = formatLogTimeFull(entry.timestamp);
 
     const method = document.createElement("span");
     method.className = "log-method";
@@ -290,6 +625,7 @@ function renderRequestLogs(entries: RequestLogEntry[]) {
 }
 
 async function refreshOAuthClients(reportError = false) {
+  if (IS_BROWSER_DEMO) return;
   try {
     const clients = await invoke<OAuthClientSummary[]>("list_oauth_clients");
     renderOAuthClients(clients);
@@ -299,6 +635,7 @@ async function refreshOAuthClients(reportError = false) {
 }
 
 async function refreshRequestLogs(reportError = false): Promise<boolean> {
+  if (IS_BROWSER_DEMO) return true;
   try {
     const logs = await invoke<RequestLogEntry[]>("get_request_logs", { limit: 50 });
     renderRequestLogs(logs);
@@ -309,23 +646,53 @@ async function refreshRequestLogs(reportError = false): Promise<boolean> {
   }
 }
 
+function applyCloudflareNamedConfigView(config: CloudflareNamedConfigView) {
+  cfSavedDomain = config.domain;
+  cfHasSavedToken = config.hasToken;
+  cfDomainInput.value = config.domain;
+  if (config.hasToken) {
+    cfTokenInput.required = false;
+    cfTokenInput.placeholder = "已保存 Token（留空直接复用，输入新值覆盖）";
+  } else {
+    cfTokenInput.required = true;
+    cfTokenInput.placeholder = "粘贴 Cloudflare Zero Trust Tunnel Token";
+  }
+  updateCustomProviderSummaries();
+}
+
 async function refreshCloudflareNamedConfig() {
+  if (IS_BROWSER_DEMO) return;
   try {
     const config = await invoke<CloudflareNamedConfigView>("get_cloudflare_named_config");
-    cfDomainInput.value = config.domain;
-    if (config.hasToken) {
-      cfTokenInput.required = false;
-      cfTokenInput.placeholder = "已保存 Token（留空直接复用，输入新值则覆盖）";
-    } else {
-      cfTokenInput.required = true;
-      cfTokenInput.placeholder = "粘贴 Cloudflare Zero Trust Tunnel Token";
-    }
+    applyCloudflareNamedConfigView(config);
   } catch (error) {
-    tunnelError.textContent = String(error);
+    setTunnelErrorText(String(error));
+  }
+}
+
+function applySelfHostedConfigView(config: SelfHostedConfig) {
+  selfHostedSaved = { ...config };
+  sshHostInput.value = config.sshHost;
+  sshUserInput.value = config.sshUser;
+  sshPortInput.value = String(config.sshPort);
+  publicDomainInput.value = config.domain;
+  remotePortInput.value = String(config.remotePort);
+  updateCaddyConfig();
+  updateCustomProviderSummaries();
+}
+
+async function refreshSelfHostedConfig() {
+  if (IS_BROWSER_DEMO) return;
+  try {
+    const config = await invoke<SelfHostedConfig>("get_self_hosted_tunnel_config");
+    applySelfHostedConfigView(config);
+  } catch (error) {
+    setTunnelErrorText(String(error));
   }
 }
 
 async function load() {
+  if (IS_BROWSER_DEMO) return;
   try {
     const [folders, localEndpoint, readOnly] = await Promise.all([
       invoke<string[]>("list_authorized_directories"),
@@ -333,9 +700,10 @@ async function load() {
       invoke<boolean>("get_read_only_mode"),
     ]);
     renderFolders(folders);
-    endpoint.textContent = localEndpoint;
+    currentLocalEndpoint = localEndpoint;
+    syncEndpointDisplay();
     renderReadOnlyMode(readOnly);
-    showMessage("MCP 服务正在本机运行");
+    showMessage("运行中", false, true);
   } catch (error) {
     showMessage(String(error), true);
   }
@@ -344,30 +712,145 @@ async function load() {
 }
 
 async function refreshTunnelStatus() {
+  if (IS_BROWSER_DEMO) return;
   try {
     const status = await invoke<TunnelStatus>("get_tunnel_status");
     if (!tunnelBusy) renderTunnelStatus(status);
   } catch (error) {
-    tunnelError.textContent = String(error);
+    setTunnelErrorText(String(error));
   }
 }
 
-window.setInterval(() => {
-  if (tunnelConnected && !tunnelBusy) {
-    void refreshTunnelStatus();
-  }
-  if (document.visibilityState === "visible") {
-    if (!oauthActionBusy) {
-      void refreshOAuthClients();
+async function changeTunnel(
+  command: string,
+  config?: SelfHostedConfig | CloudflareNamedConfig,
+): Promise<boolean> {
+  if (IS_BROWSER_DEMO) {
+    if (command === "stop_tunnel") {
+      renderTunnelStatus({ connected: false, provider: null, endpoint: null, error: null });
+      showMessage("已断开远程隧道");
+      return true;
     }
-    void refreshRequestLogs();
+    const providerMap: Record<string, string> = {
+      start_cloudflare_quick_tunnel: "Cloudflare 临时隧道",
+      start_hosted_tunnel: "localhost.run",
+      start_cloudflare_named_tunnel: "Cloudflare 固定域名",
+      start_self_hosted_tunnel: "自备服务器",
+    };
+    const domain =
+      config && "domain" in config && config.domain
+        ? config.domain
+        : "misty-meadow-8492.trycloudflare.com";
+    renderTunnelStatus({
+      connected: true,
+      provider: providerMap[command] ?? "Cloudflare 临时隧道",
+      endpoint: `https://${domain}/mcp`,
+      error: null,
+    });
+    closeSheet();
+    showMessage("已连接公网隧道");
+    return true;
   }
-}, 5000);
+
+  tunnelBusy = true;
+  updateTunnelButtons();
+  tunnelStatusLabel.textContent =
+    command === "stop_tunnel" ? "正在断开公网隧道…" : "正在建立公网隧道…";
+  tunnelStatusLabel.dataset.state = "";
+  setTunnelErrorText(null);
+
+  try {
+    const args = config !== undefined ? { config } : undefined;
+    const status = await invoke<TunnelStatus>(command, args);
+    renderTunnelStatus(status);
+    if (command === "stop_tunnel") {
+      showMessage("已断开远程隧道");
+      return true;
+    }
+    if (status.connected && !status.error) {
+      closeSheet();
+      showMessage("公网隧道已连接");
+      return true;
+    }
+    return false;
+  } catch (error) {
+    try {
+      const status = await invoke<TunnelStatus>("get_tunnel_status");
+      renderTunnelStatus(status);
+    } catch {
+      // Keep existing UI state if fallback status check also fails
+    }
+    setTunnelErrorText(String(error));
+    return false;
+  } finally {
+    tunnelBusy = false;
+    updateTunnelButtons();
+  }
+}
+
+/* === Event Wiring === */
+for (const btn of tabButtons) {
+  btn.addEventListener("click", () => {
+    const tab = btn.dataset.tab as TabId | undefined;
+    if (tab) switchTab(tab);
+  });
+}
+
+openTunnelTabButton.addEventListener("click", () => {
+  switchTab("tunnel");
+});
+
+async function handleCopyLocalEndpoint() {
+  if (!currentLocalEndpoint) return;
+  try {
+    await copyToClipboard(currentLocalEndpoint);
+    showMessage("本机 MCP 地址已复制");
+  } catch (error) {
+    showMessage(String(error), true);
+  }
+}
+
+localEndpointTrigger.addEventListener("click", () => {
+  void handleCopyLocalEndpoint();
+});
+
+copyLocalEndpointButton.addEventListener("click", () => {
+  void handleCopyLocalEndpoint();
+});
+
+copyDirectEndpointButton.addEventListener("click", async () => {
+  const baseEndpoint = (remoteEndpoint.textContent ?? "").trim();
+  if (!baseEndpoint) return;
+  try {
+    const key = await ensureAccessKey();
+    const separator = baseEndpoint.includes("?") ? "&" : "?";
+    const directEndpoint = `${baseEndpoint}${separator}secret-key=${encodeURIComponent(key)}`;
+    await copyToClipboard(directEndpoint);
+    showMessage("免密直连地址已复制（适用 ChatGPT No Auth / Gemini）");
+  } catch (error) {
+    showMessage(String(error), true);
+  }
+});
+
+copyRemoteEndpointButton.addEventListener("click", async () => {
+  try {
+    await copyToClipboard(remoteEndpoint.textContent ?? "");
+    showMessage("公网 MCP 地址已复制");
+  } catch (error) {
+    showMessage(String(error), true);
+  }
+});
+
+addFolderButton.addEventListener("click", () => {
+  void handleChooseFolder();
+});
 
 readOnlyToggle.addEventListener("click", async () => {
   readOnlyToggle.disabled = true;
   try {
-    const applied = await invoke<boolean>("set_read_only_mode", { readOnly: !readOnlyMode });
+    const applied = IS_BROWSER_DEMO
+      ? !readOnlyMode
+      : await invoke<boolean>("set_read_only_mode", { readOnly: !readOnlyMode });
     renderReadOnlyMode(applied);
     showMessage(applied ? "已开启只读保护模式" : "已关闭只读保护模式");
   } catch (error) {
@@ -377,42 +860,35 @@ readOnlyToggle.addEventListener("click", async () => {
   }
 });
 
-void listen<boolean>("read-only-changed", (event) => {
-  renderReadOnlyMode(event.payload);
-  showMessage(event.payload ? "已开启只读保护模式" : "已关闭只读保护模式");
+openCfSheetButton.addEventListener("click", () => {
+  openSheet("cf");
 });
 
-addFolderButton.addEventListener("click", async () => {
-  addFolderButton.disabled = true;
-  showMessage("请选择要授权的文件夹");
-  try {
-    const folders = await invoke<string[]>("choose_authorized_directory");
-    renderFolders(folders);
-    showMessage("文件夹授权已保存");
-  } catch (error) {
-    showMessage(String(error), true);
-  } finally {
-    addFolderButton.disabled = false;
-  }
+openSshSheetButton.addEventListener("click", () => {
+  openSheet("ssh");
 });
 
-async function changeTunnel(command: string, config?: SelfHostedConfig | CloudflareNamedConfig) {
-  tunnelBusy = true;
-  updateTunnelButtons();
-  tunnelStatusLabel.textContent = command === "stop_tunnel" ? "正在断开…" : "正在连接…";
-  tunnelError.textContent = "";
-  try {
-    const args = config !== undefined ? { config } : undefined;
-    renderTunnelStatus(await invoke<TunnelStatus>(command, args));
-  } catch (error) {
-    const status = await invoke<TunnelStatus>("get_tunnel_status");
-    renderTunnelStatus(status);
-    tunnelError.textContent = String(error);
-  } finally {
-    tunnelBusy = false;
-    updateTunnelButtons();
-  }
+for (const closeEl of document.querySelectorAll<HTMLElement>("[data-close-sheet]")) {
+  closeEl.addEventListener("click", () => {
+    closeSheet();
+  });
 }
+
+(Object.keys(sheetBackdrops) as SheetId[]).forEach((sheetId) => {
+  const backdrop = sheetBackdrops[sheetId];
+  backdrop.addEventListener("mousedown", (event) => {
+    if (event.target === backdrop) {
+      closeSheet();
+    }
+  });
+});
+
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && activeSheet) {
+    event.preventDefault();
+    closeSheet();
+  }
+});
 
 startHostedTunnelButton.addEventListener("click", () => {
   void changeTunnel("start_hosted_tunnel");
@@ -422,41 +898,102 @@ startCfQuickButton.addEventListener("click", () => {
   void changeTunnel("start_cloudflare_quick_tunnel");
 });
 
-cfNamedForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
+quickCfNamedButton.addEventListener("click", async () => {
   await changeTunnel("start_cloudflare_named_tunnel", {
-    domain: cfDomainInput.value,
-    token: cfTokenInput.value,
+    domain: cfSavedDomain,
+    token: "",
   });
-  cfTokenInput.value = "";
   await refreshCloudflareNamedConfig();
 });
 
-selfHostedForm.addEventListener("submit", (event) => {
+quickSelfHostedButton.addEventListener("click", () => {
+  void changeTunnel("start_self_hosted_tunnel", selfHostedSaved);
+});
+
+cfNamedForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  void changeTunnel("start_self_hosted_tunnel", {
+  const ok = await changeTunnel("start_cloudflare_named_tunnel", {
+    domain: cfDomainInput.value,
+    token: cfTokenInput.value,
+  });
+  if (ok) {
+    cfTokenInput.value = "";
+    await refreshCloudflareNamedConfig();
+  }
+});
+
+selfHostedForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const payload: SelfHostedConfig = {
     sshHost: sshHostInput.value,
     sshUser: sshUserInput.value,
     sshPort: sshPortInput.valueAsNumber,
     remotePort: remotePortInput.valueAsNumber,
     domain: publicDomainInput.value,
-  });
+  };
+  const ok = await changeTunnel("start_self_hosted_tunnel", payload);
+  if (ok) {
+    selfHostedSaved = { ...payload };
+    updateCustomProviderSummaries();
+  }
 });
 
 for (const input of [publicDomainInput, remotePortInput]) {
   input.addEventListener("input", updateCaddyConfig);
 }
 
+copyCaddyConfigButton.addEventListener("click", async () => {
+  try {
+    await copyToClipboard(caddyConfig.textContent ?? "");
+    showMessage("Caddy 配置片段已复制");
+  } catch (error) {
+    showMessage(String(error), true);
+  }
+});
+
 stopTunnelButton.addEventListener("click", () => {
   void changeTunnel("stop_tunnel");
 });
 
-copyRemoteEndpointButton.addEventListener("click", async () => {
+toggleKeyButton.addEventListener("click", async () => {
   try {
-    await writeText(remoteEndpoint.textContent ?? "");
-    showMessage("远程 MCP 地址已复制");
+    const key = await ensureAccessKey();
+    keyIsVisible = !keyIsVisible;
+    accessKey.textContent = keyIsVisible ? key : MASKED_ACCESS_KEY;
+    toggleKeyButton.textContent = keyIsVisible ? "隐藏" : "显示";
   } catch (error) {
     showMessage(String(error), true);
+  }
+});
+
+copyKeyButton.addEventListener("click", async () => {
+  try {
+    const key = await ensureAccessKey();
+    await copyToClipboard(key);
+    showMessage("访问密钥已复制");
+  } catch (error) {
+    showMessage(String(error), true);
+  }
+});
+
+rotateKeyButton.addEventListener("click", async () => {
+  if (!window.confirm("重新生成后，旧密钥会立即失效。继续吗？")) {
+    return;
+  }
+
+  rotateKeyButton.disabled = true;
+  try {
+    revealedKey = IS_BROWSER_DEMO
+      ? "sfmcp_live_4z8wB1cM7qP9xK2vR5nJ"
+      : await invoke<string>("rotate_access_key");
+    keyIsVisible = true;
+    accessKey.textContent = revealedKey;
+    toggleKeyButton.textContent = "隐藏";
+    showMessage("访问密钥已重置");
+  } catch (error) {
+    showMessage(String(error), true);
+  } finally {
+    rotateKeyButton.disabled = false;
   }
 });
 
@@ -468,10 +1005,16 @@ revokeAllOAuthButton.addEventListener("click", async () => {
   oauthActionBusy = true;
   revokeAllOAuthButton.disabled = true;
   try {
+    if (IS_BROWSER_DEMO) {
+      oauthActionBusy = false;
+      renderOAuthClients([]);
+      showMessage("已撤销全部客户端授权");
+      return;
+    }
     const revokedCount = await invoke<number>("revoke_all_oauth_clients");
     oauthActionBusy = false;
     await refreshOAuthClients(true);
-    showMessage(`已撤销全部 OAuth 客户端授权（共 ${revokedCount} 项）`);
+    showMessage(`已撤销全部授权（${revokedCount} 项）`);
   } catch (error) {
     oauthActionBusy = false;
     await refreshOAuthClients();
@@ -493,7 +1036,9 @@ refreshLogsButton.addEventListener("click", async () => {
 clearLogsButton.addEventListener("click", async () => {
   clearLogsButton.disabled = true;
   try {
-    await invoke<void>("clear_request_logs");
+    if (!IS_BROWSER_DEMO) {
+      await invoke<void>("clear_request_logs");
+    }
     renderRequestLogs([]);
     showMessage("已清空访问记录");
   } catch (error) {
@@ -503,58 +1048,119 @@ clearLogsButton.addEventListener("click", async () => {
   }
 });
 
-void load();
-void refreshTunnelStatus();
-void refreshCloudflareNamedConfig();
-void invoke<SelfHostedConfig>("get_self_hosted_tunnel_config").then((config) => {
-  sshHostInput.value = config.sshHost;
-  sshUserInput.value = config.sshUser;
-  sshPortInput.value = String(config.sshPort);
-  publicDomainInput.value = config.domain;
-  remotePortInput.value = String(config.remotePort);
-  updateCaddyConfig();
-}).catch((error: unknown) => {
-  tunnelError.textContent = String(error);
-});
+/* === Runtime Initialization (Strict Tauri vs Browser-Only Preview Guard) === */
+function initBrowserDemoPreview() {
+  if (IS_TAURI_RUNTIME || !IS_BROWSER_DEMO || !BROWSER_DEMO_PARAMS) return;
 
-toggleKeyButton.addEventListener("click", async () => {
-  try {
-    if (!revealedKey) {
-      revealedKey = await invoke<string>("get_access_key");
+  const theme = BROWSER_DEMO_PARAMS.get("theme");
+  if (theme === "dark" || theme === "light") {
+    document.documentElement.dataset.theme = theme;
+  }
+
+  const tab = BROWSER_DEMO_PARAMS.get("tab");
+  if (tab === "folders" || tab === "tunnel" || tab === "security") {
+    switchTab(tab);
+  }
+
+  currentLocalEndpoint = "http://127.0.0.1:54128/mcp";
+  renderFolders([
+    "/Users/kingston/Documents/Specs",
+    "/Users/kingston/Developer/share-notes",
+    "/Users/kingston/Desktop/Design-Assets",
+  ]);
+  renderReadOnlyMode(true);
+  applyCloudflareNamedConfigView({
+    domain: "files.kingston.dev",
+    hasToken: true,
+  });
+  applySelfHostedConfigView({
+    sshHost: "edge.kingston.dev",
+    sshUser: "deploy",
+    sshPort: 22,
+    domain: "mcp.kingston.dev",
+    remotePort: 18273,
+  });
+
+  const isConnected = BROWSER_DEMO_PARAMS.get("connected") === "1";
+  renderTunnelStatus(
+    isConnected
+      ? {
+          connected: true,
+          provider: "Cloudflare 临时隧道",
+          endpoint: "https://misty-meadow-8492.trycloudflare.com/mcp",
+          error: null,
+        }
+      : {
+          connected: false,
+          provider: null,
+          endpoint: null,
+          error: null,
+        },
+  );
+
+  renderOAuthClients([
+    {
+      clientId: "claude_mcp_94f8a21c3b",
+      clientName: "Claude Desktop",
+      redirectUris: ["https://claude.ai/api/mcp/auth_callback"],
+      activeSessions: 2,
+      lastExpiresAt: null,
+    },
+    {
+      clientId: "chatgpt_conn_72d19e4a",
+      clientName: "ChatGPT Connector",
+      redirectUris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+      activeSessions: 1,
+      lastExpiresAt: null,
+    },
+  ]);
+
+  const baseTs = Math.floor(new Date(2026, 11, 17, 18, 44, 51).getTime() / 1000);
+  renderRequestLogs([
+    { timestamp: baseTs, method: "POST", path: "/mcp", status: 200 },
+    { timestamp: baseTs - 14, method: "POST", path: "/mcp", status: 200 },
+    { timestamp: baseTs - 49, method: "GET", path: "/.well-known/oauth-authorization-server", status: 200 },
+    { timestamp: baseTs - 93, method: "POST", path: "/mcp", status: 401 },
+  ]);
+
+  showMessage("运行中", false, true);
+
+  const sheet = BROWSER_DEMO_PARAMS.get("sheet");
+  if (sheet === "cf" || sheet === "ssh") {
+    openSheet(sheet);
+  }
+}
+
+if (IS_BROWSER_DEMO) {
+  initBrowserDemoPreview();
+} else {
+  void listen<boolean>("read-only-changed", (event) => {
+    renderReadOnlyMode(event.payload);
+    showMessage(event.payload ? "已开启只读保护模式" : "已关闭只读保护模式");
+  });
+
+  void listen<TunnelStatus>("tunnel-changed", (event) => {
+    const wasConnected = tunnelConnected;
+    renderTunnelStatus(event.payload);
+    if (wasConnected && !event.payload.connected) {
+      showMessage("已断开远程隧道");
     }
-    keyIsVisible = !keyIsVisible;
-    accessKey.textContent = keyIsVisible ? revealedKey : "••••••••••••••••••••••••";
-    toggleKeyButton.textContent = keyIsVisible ? "隐藏" : "显示";
-  } catch (error) {
-    showMessage(String(error), true);
-  }
-});
+  });
 
-copyKeyButton.addEventListener("click", async () => {
-  try {
-    revealedKey ||= await invoke<string>("get_access_key");
-    await writeText(revealedKey);
-    showMessage("访问密钥已复制");
-  } catch (error) {
-    showMessage(String(error), true);
-  }
-});
+  window.setInterval(() => {
+    if (tunnelConnected && !tunnelBusy) {
+      void refreshTunnelStatus();
+    }
+    if (document.visibilityState === "visible") {
+      if (!oauthActionBusy) {
+        void refreshOAuthClients();
+      }
+      void refreshRequestLogs();
+    }
+  }, 5000);
 
-rotateKeyButton.addEventListener("click", async () => {
-  if (!window.confirm("重新生成后，旧密钥会立即失效。继续吗？")) {
-    return;
-  }
-
-  rotateKeyButton.disabled = true;
-  try {
-    revealedKey = await invoke<string>("rotate_access_key");
-    keyIsVisible = true;
-    accessKey.textContent = revealedKey;
-    toggleKeyButton.textContent = "隐藏";
-    showMessage("访问密钥已轮换");
-  } catch (error) {
-    showMessage(String(error), true);
-  } finally {
-    rotateKeyButton.disabled = false;
-  }
-});
+  void load();
+  void refreshTunnelStatus();
+  void refreshCloudflareNamedConfig();
+  void refreshSelfHostedConfig();
+}

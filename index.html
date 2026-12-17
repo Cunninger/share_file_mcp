@@ -3,185 +3,687 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f5f4f1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#FAF9F5" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#1A1D21" media="(prefers-color-scheme: dark)" />
     <title>Share File MCP</title>
     <link rel="stylesheet" href="/src/styles.css" />
     <script type="module" src="/src/main.ts" defer></script>
   </head>
   <body>
-    <main class="app-shell">
-      <header class="topbar">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true">S</span>
-          <span>Share File MCP</span>
+    <div class="app-window">
+      <header class="window-bar" data-tauri-drag-region>
+        <div class="traffic-light-safezone" data-tauri-drag-region aria-hidden="true"></div>
+
+        <nav class="tab-capsule" role="tablist" aria-label="主视图切换">
+          <button
+            class="tab-pill is-active"
+            id="tab-folders"
+            role="tab"
+            type="button"
+            aria-selected="true"
+            aria-controls="panel-folders"
+            data-tab="folders"
+          >
+            共享目录
+          </button>
+          <button
+            class="tab-pill"
+            id="tab-tunnel"
+            role="tab"
+            type="button"
+            aria-selected="false"
+            aria-controls="panel-tunnel"
+            data-tab="tunnel"
+          >
+            远程连接
+          </button>
+          <button
+            class="tab-pill"
+            id="tab-security"
+            role="tab"
+            type="button"
+            aria-selected="false"
+            aria-controls="panel-security"
+            data-tab="security"
+          >
+            安全与记录
+          </button>
+        </nav>
+
+        <div class="window-status-zone" data-tauri-drag-region>
+          <div class="status-cluster" data-tauri-drag-region>
+            <span class="live-dot" id="live-dot" data-tauri-drag-region aria-hidden="true"></span>
+            <span class="status-text" id="message" role="status" data-tauri-drag-region>正在启动…</span>
+          </div>
         </div>
-        <span class="local-badge"><span class="status-dot"></span>本机服务</span>
       </header>
 
-      <section class="intro">
-        <p class="eyebrow">文件访问</p>
-        <h1>选择要分享的文件夹</h1>
-        <p class="intro-copy">AI 只能查看和管理你在这里授权的文件夹。</p>
-      </section>
-
-      <section class="panel folders-panel" aria-labelledby="folders-title">
-        <div class="panel-heading">
-          <div>
-            <h2 id="folders-title">已授权文件夹</h2>
-            <p>可以随时移除授权</p>
-          </div>
-          <button class="primary-button" id="add-folder" type="button">
-            <span aria-hidden="true">＋</span> 添加文件夹
-          </button>
-        </div>
-        <div class="readonly-bar">
-          <div class="readonly-copy">
-            <div class="readonly-title-row">
-              <span class="readonly-title" id="readonly-label">只读保护模式</span>
-              <span class="readonly-pill" id="readonly-pill" data-active="false">关闭</span>
-            </div>
-            <p class="readonly-desc" id="readonly-desc">开启后仅允许 AI 列出、读取和搜索文件，禁止创建、修改或移入废纸篓。</p>
-          </div>
-          <button
-            class="switch-button"
-            id="readonly-toggle"
-            type="button"
-            role="switch"
-            aria-checked="false"
-            aria-labelledby="readonly-label"
-            aria-describedby="readonly-desc"
+      <main class="workspace-scroll">
+        <div class="workspace-column">
+          <section
+            class="card endpoint-card"
+            id="endpoint-card"
+            data-connected="false"
+            aria-label="MCP 服务连接地址"
           >
-            <span class="switch-thumb" aria-hidden="true"></span>
+            <div class="endpoint-state">
+              <span class="endpoint-dot" id="endpoint-dot" aria-hidden="true"></span>
+              <span class="tunnel-status" id="tunnel-status">仅本机访问 · 同一台 Mac 上的 AI 客户端可直接连接</span>
+            </div>
+
+            <div class="endpoint-local-slot" id="local-address">
+              <button
+                class="endpoint-local-trigger"
+                id="local-endpoint-trigger"
+                type="button"
+                title="点击复制本机 MCP 地址"
+              >
+                <span class="local-chip-prefix">本机</span>
+                <code class="endpoint-code mono" id="endpoint">正在启动…</code>
+                <svg
+                  class="local-chip-copy-icon"
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="9" y="9" width="13" height="13" rx="2.5"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+              </button>
+
+              <div class="endpoint-actions" id="local-actions">
+                <button class="pill-btn pill-secondary" id="open-tunnel-tab" type="button">
+                  开启公网连接
+                </button>
+                <button class="pill-btn pill-primary" id="copy-local-endpoint" type="button">
+                  复制本机地址
+                </button>
+              </div>
+            </div>
+
+            <div class="endpoint-remote-slot" id="remote-address" hidden>
+              <code class="endpoint-code mono" id="remote-endpoint"></code>
+              <div class="endpoint-actions">
+                <button class="pill-btn pill-secondary" id="stop-tunnel" type="button">断开</button>
+                <button
+                  class="pill-btn pill-secondary"
+                  id="copy-direct-endpoint"
+                  type="button"
+                  title="带 ?secret-key= 参数，粘贴到 ChatGPT (选 No Auth) 或 Gemini 即可免配置直连"
+                >
+                  复制免密链接
+                </button>
+                <button
+                  class="pill-btn pill-primary"
+                  id="copy-remote-endpoint"
+                  type="button"
+                  title="复制标准 OAuth 地址（适用 Gemini / Claude / ChatGPT OAuth）"
+                >
+                  复制地址
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section
+            class="tab-panel"
+            id="panel-folders"
+            role="tabpanel"
+            aria-labelledby="tab-folders"
+          >
+            <div class="section-group">
+              <div class="section-bar">
+                <h2 class="section-label" id="folders-title">已授权文件夹</h2>
+                <button class="pill-btn pill-secondary pill-with-icon" id="add-folder" type="button">
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M12 5v14M5 12h14"></path>
+                  </svg>
+                  <span>添加文件夹</span>
+                </button>
+              </div>
+
+              <div class="card">
+                <ul
+                  class="grouped-list folder-list"
+                  id="folder-list"
+                  aria-labelledby="folders-title"
+                  aria-live="polite"
+                >
+                  <li class="empty-row">正在读取授权目录…</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="section-group">
+              <div class="section-bar">
+                <h2 class="section-label">访问权限</h2>
+              </div>
+
+              <div class="card">
+                <div class="list-row permission-row">
+                  <span class="row-icon" aria-hidden="true">
+                    <svg
+                      width="18"
+                      height="18"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                    </svg>
+                  </span>
+                  <div class="row-copy">
+                    <span class="row-title" id="readonly-label">只读保护模式</span>
+                    <p class="row-subtitle" id="readonly-desc">
+                      仅允许 AI 浏览、读取与搜索文件，禁止创建、修改或移入废纸篓
+                    </p>
+                  </div>
+                  <button
+                    class="macos-switch"
+                    id="readonly-toggle"
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    aria-labelledby="readonly-label"
+                    aria-describedby="readonly-desc"
+                  >
+                    <span class="macos-switch-thumb" aria-hidden="true"></span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section
+            class="tab-panel"
+            id="panel-tunnel"
+            role="tabpanel"
+            aria-labelledby="tab-tunnel"
+            hidden
+          >
+            <div class="alert-bar" id="tunnel-error-bar" hidden>
+              <svg
+                class="alert-icon"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="10"></circle>
+                <line x1="12" y1="8" x2="12" y2="12"></line>
+                <line x1="12" y1="16" x2="12.01" y2="16"></line>
+              </svg>
+              <p class="alert-text" id="tunnel-error" role="status"></p>
+            </div>
+
+            <div class="section-group">
+              <div class="section-bar">
+                <h2 class="section-label" id="tunnel-title">一键临时隧道</h2>
+              </div>
+
+              <div class="card">
+                <div class="grouped-list">
+                  <div class="list-row provider-row" data-provider="Cloudflare 临时隧道">
+                    <span class="row-icon" aria-hidden="true">
+                      <svg
+                        width="18"
+                        height="18"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"></path>
+                      </svg>
+                    </span>
+                    <div class="row-copy">
+                      <span class="row-title">Cloudflare 临时隧道</span>
+                      <p class="row-subtitle">通过本机 cloudflared 建立免费 HTTPS 隧道，无需账号</p>
+                    </div>
+                    <div class="row-actions">
+                      <span class="active-provider-pill" id="active-cf-quick" hidden>
+                        <span class="active-dot" aria-hidden="true"></span>已连接
+                      </span>
+                      <button class="pill-btn pill-secondary" id="start-cf-quick-tunnel" type="button">
+                        连接
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="list-row provider-row" data-provider="localhost.run">
+                    <span class="row-icon" aria-hidden="true">
+                      <svg
+                        width="18"
+                        height="18"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M9 17H7A5 5 0 0 1 7 7h2"></path>
+                        <path d="M15 7h2a5 5 0 1 1 0 10h-2"></path>
+                        <line x1="8" y1="12" x2="16" y2="12"></line>
+                      </svg>
+                    </span>
+                    <div class="row-copy">
+                      <span class="row-title">托管通道 · localhost.run</span>
+                      <p class="row-subtitle">免安装获取临时 HTTPS 地址，通道服务方可见转发流量</p>
+                    </div>
+                    <div class="row-actions">
+                      <span class="active-provider-pill" id="active-hosted" hidden>
+                        <span class="active-dot" aria-hidden="true"></span>已连接
+                      </span>
+                      <button class="pill-btn pill-secondary" id="start-hosted-tunnel" type="button">
+                        连接
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="section-group">
+              <div class="section-bar">
+                <h2 class="section-label">固定域名与自备服务器</h2>
+              </div>
+
+              <div class="card">
+                <div class="grouped-list">
+                  <div class="list-row provider-row" data-provider="Cloudflare 固定域名">
+                    <span class="row-icon" aria-hidden="true">
+                      <svg
+                        width="18"
+                        height="18"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <circle cx="12" cy="12" r="9"></circle>
+                        <path d="M3.6 9h16.8M3.6 15h16.8"></path>
+                        <path d="M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18"></path>
+                      </svg>
+                    </span>
+                    <div class="row-copy">
+                      <span class="row-title">Cloudflare 固定域名</span>
+                      <p class="row-subtitle" id="cf-named-summary">
+                        绑定 Cloudflare Zero Trust 固定域名与 Tunnel Token
+                      </p>
+                    </div>
+                    <div class="row-actions">
+                      <span class="active-provider-pill" id="active-cf-named" hidden>
+                        <span class="active-dot" aria-hidden="true"></span>已连接
+                      </span>
+                      <button class="pill-btn pill-secondary" id="open-cf-sheet" type="button">
+                        配置…
+                      </button>
+                      <button class="pill-btn pill-secondary" id="quick-cf-named" type="button" hidden>
+                        连接
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="list-row provider-row" data-provider="自备服务器">
+                    <span class="row-icon" aria-hidden="true">
+                      <svg
+                        width="18"
+                        height="18"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <rect x="3" y="4" width="18" height="6" rx="2"></rect>
+                        <rect x="3" y="14" width="18" height="6" rx="2"></rect>
+                        <line x1="7" y1="7" x2="7.01" y2="7"></line>
+                        <line x1="7" y1="17" x2="7.01" y2="17"></line>
+                      </svg>
+                    </span>
+                    <div class="row-copy">
+                      <span class="row-title">自备 SSH + Caddy 服务器</span>
+                      <p class="row-subtitle" id="self-hosted-summary">
+                        通过自有服务器 SSH 远程转发与 Caddy 反代提供固定域名
+                      </p>
+                    </div>
+                    <div class="row-actions">
+                      <span class="active-provider-pill" id="active-self-hosted" hidden>
+                        <span class="active-dot" aria-hidden="true"></span>已连接
+                      </span>
+                      <button class="pill-btn pill-secondary" id="open-ssh-sheet" type="button">
+                        配置…
+                      </button>
+                      <button class="pill-btn pill-secondary" id="quick-self-hosted" type="button" hidden>
+                        连接
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section
+            class="tab-panel"
+            id="panel-security"
+            role="tabpanel"
+            aria-labelledby="tab-security"
+            hidden
+          >
+            <div class="section-group">
+              <div class="card">
+                <div class="list-row key-row">
+                  <span class="row-icon" aria-hidden="true">
+                    <svg
+                      width="17"
+                      height="17"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <circle cx="7.5" cy="15.5" r="4.5"></circle>
+                      <path d="m21 2-9.6 9.6"></path>
+                      <path d="m15.5 7.5 3 3L22 7l-3-3"></path>
+                    </svg>
+                  </span>
+                  <span class="key-label" id="key-title">远程访问密钥</span>
+                  <code class="key-code mono" id="access-key" aria-live="polite">••••••••••••••••••••</code>
+                  <div class="row-actions">
+                    <button class="pill-btn pill-compact pill-secondary" id="toggle-key" type="button">
+                      显示
+                    </button>
+                    <button class="pill-btn pill-compact pill-secondary" id="copy-key" type="button">
+                      复制
+                    </button>
+                    <button
+                      class="pill-btn pill-compact pill-ghost-danger"
+                      id="rotate-key"
+                      type="button"
+                      title="重新生成后旧密钥会立即失效"
+                    >
+                      重置
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="section-group">
+              <div class="section-bar">
+                <h2 class="section-label" id="governance-title">OAuth 授权客户端</h2>
+                <button
+                  class="pill-btn pill-compact pill-ghost-danger"
+                  id="revoke-all-oauth"
+                  type="button"
+                  disabled
+                >
+                  全部撤销
+                </button>
+              </div>
+
+              <div class="card">
+                <ul
+                  class="grouped-list oauth-client-list"
+                  id="oauth-client-list"
+                  aria-labelledby="governance-title"
+                  aria-live="polite"
+                >
+                  <li class="empty-row">暂无通过浏览器授权的云端客户端</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="section-group">
+              <div class="section-bar">
+                <h2 class="section-label" id="audit-title">最近访问记录</h2>
+                <div class="section-actions">
+                  <button class="pill-btn pill-compact pill-secondary" id="refresh-logs" type="button">
+                    刷新
+                  </button>
+                  <button class="pill-btn pill-compact pill-secondary" id="clear-logs" type="button">
+                    清空
+                  </button>
+                </div>
+              </div>
+
+              <div class="card">
+                <ul
+                  class="grouped-list request-log-list"
+                  id="request-log-list"
+                  aria-labelledby="audit-title"
+                >
+                  <li class="empty-row">暂无请求记录</li>
+                </ul>
+              </div>
+            </div>
+          </section>
+
+          <footer class="workspace-footer">
+            <span>正在本机运行 · 关闭窗口后驻留菜单栏后台服务</span>
+          </footer>
+        </div>
+      </main>
+    </div>
+
+    <div
+      class="sheet-backdrop"
+      id="sheet-cf"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="sheet-cf-title"
+      hidden
+    >
+      <div class="sheet-dialog">
+        <div class="sheet-header">
+          <div class="sheet-heading-copy">
+            <h3 class="sheet-title" id="sheet-cf-title">Cloudflare 固定域名</h3>
+            <p class="sheet-subtitle">在 Cloudflare Zero Trust 中将主机名指向本机服务后填入配置</p>
+          </div>
+          <button class="sheet-close" type="button" data-close-sheet aria-label="关闭弹窗">
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.9"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
           </button>
         </div>
-        <ul class="folder-list" id="folder-list" aria-live="polite">
-          <li class="empty-state">正在读取授权列表…</li>
-        </ul>
-      </section>
 
-      <section class="panel key-panel" aria-labelledby="key-title">
-        <div class="panel-heading">
-          <div>
-            <h2 id="key-title">远程访问密钥</h2>
-            <p>云端 MCP 客户端连接时使用</p>
-          </div>
-          <button class="icon-button rotate-button" id="rotate-key" type="button">重新生成</button>
-        </div>
-        <div class="key-body">
-          <div class="key-value">
-            <code id="access-key" aria-live="polite">••••••••••••••••••••••••</code>
-            <button class="icon-button" id="toggle-key" type="button">显示</button>
-            <button class="icon-button" id="copy-key" type="button">复制</button>
-          </div>
-          <p class="key-note">重新生成后，旧密钥会立即失效。</p>
-        </div>
-      </section>
+        <form class="sheet-form" id="cf-named-form">
+          <label class="field-group">
+            <span class="field-label">HTTPS 域名</span>
+            <input
+              id="cf-domain"
+              name="cf-domain"
+              autocomplete="url"
+              placeholder="files.example.com"
+              required
+            />
+          </label>
 
-      <section class="connection-panel" aria-label="MCP 服务状态">
-        <div class="connection-heading">
-          <span class="connection-icon" aria-hidden="true">↗</span>
-          <span>MCP 服务地址</span>
-          <span class="running-label">运行中</span>
-        </div>
-        <code id="endpoint">正在启动…</code>
-        <p class="connection-note">同一台 Mac 上的客户端可以直接连接此地址。云端 AI 需要使用下面的公网地址。</p>
-      </section>
+          <label class="field-group">
+            <span class="field-label">Tunnel Token</span>
+            <input
+              id="cf-token"
+              name="cf-token"
+              type="password"
+              autocomplete="off"
+              placeholder="粘贴 Cloudflare Zero Trust Tunnel Token"
+              required
+            />
+          </label>
 
-      <section class="panel tunnel-panel" aria-labelledby="tunnel-title">
-        <div class="panel-heading">
-          <div>
-            <h2 id="tunnel-title">远程连接</h2>
-            <p>建立隧道后，云端 MCP 客户端可通过 HTTPS 访问本机服务。</p>
+          <p class="sheet-error" id="cf-sheet-error" hidden></p>
+
+          <div class="sheet-footer">
+            <button class="pill-btn pill-secondary" type="button" data-close-sheet>取消</button>
+            <button class="pill-btn pill-primary" id="start-cf-named-tunnel" type="submit">
+              保存并连接
+            </button>
           </div>
-          <span id="tunnel-status" class="tunnel-status">未连接</span>
+        </form>
+      </div>
+    </div>
+
+    <div
+      class="sheet-backdrop"
+      id="sheet-ssh"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="sheet-ssh-title"
+      hidden
+    >
+      <div class="sheet-dialog sheet-dialog-wide">
+        <div class="sheet-header">
+          <div class="sheet-heading-copy">
+            <h3 class="sheet-title" id="sheet-ssh-title">自备 SSH + Caddy 服务器</h3>
+            <p class="sheet-subtitle">使用系统 SSH 密钥建立远程端口转发，首次连接记录主机指纹</p>
+          </div>
+          <button class="sheet-close" type="button" data-close-sheet aria-label="关闭弹窗">
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.9"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
         </div>
-        <div class="tunnel-body">
-          <div class="hosted-connection">
-            <div>
-              <h3>托管通道</h3>
-              <p>localhost.run 提供临时 HTTPS 地址，并能看到转发的文件请求和访问密钥。免费地址可能变化。</p>
+
+        <form class="sheet-form" id="self-hosted-form">
+          <div class="field-grid-2">
+            <label class="field-group">
+              <span class="field-label">SSH 服务器</span>
+              <input
+                id="ssh-host"
+                name="ssh-host"
+                autocomplete="url"
+                placeholder="server.example.com"
+                required
+              />
+            </label>
+            <label class="field-group">
+              <span class="field-label">SSH 用户名</span>
+              <input
+                id="ssh-user"
+                name="ssh-user"
+                autocomplete="username"
+                placeholder="ubuntu"
+                required
+              />
+            </label>
+          </div>
+
+          <div class="field-grid-2">
+            <label class="field-group">
+              <span class="field-label">SSH 端口</span>
+              <input
+                id="ssh-port"
+                name="ssh-port"
+                type="number"
+                min="1"
+                max="65535"
+                value="22"
+                required
+              />
+            </label>
+            <label class="field-group">
+              <span class="field-label">服务器回环端口</span>
+              <input
+                id="remote-port"
+                name="remote-port"
+                type="number"
+                min="1024"
+                max="65535"
+                value="18273"
+                required
+              />
+            </label>
+          </div>
+
+          <label class="field-group">
+            <span class="field-label">HTTPS 域名</span>
+            <input
+              id="public-domain"
+              name="public-domain"
+              autocomplete="url"
+              placeholder="files.example.com"
+              required
+            />
+          </label>
+
+          <div class="code-well-group">
+            <div class="code-well-bar">
+              <span class="field-label">服务器 Caddyfile 反向代理片段</span>
+              <button class="pill-btn pill-xs pill-secondary" id="copy-caddy-config" type="button">
+                复制配置
+              </button>
             </div>
-            <button class="primary-button" id="start-hosted-tunnel" type="button">连接</button>
-          </div>
-
-          <div class="hosted-connection">
-            <div>
-              <h3>Cloudflare 临时隧道</h3>
-              <p>通过本机 cloudflared 建立免费 HTTPS 隧道（trycloudflare.com），无需账号，重连后地址会变化。</p>
-            </div>
-            <button class="primary-button" id="start-cf-quick-tunnel" type="button">连接</button>
-          </div>
-
-          <details class="self-hosted" id="cf-named-details">
-            <summary>使用 Cloudflare 固定域名 (Tunnel Token)</summary>
-            <p class="form-note">在 Cloudflare Zero Trust 中创建 Tunnel 并配置公共主机名指向本机服务后，填入绑定的域名与 Tunnel Token。</p>
-            <form id="cf-named-form">
-              <label>HTTPS 域名<input id="cf-domain" name="cf-domain" autocomplete="url" placeholder="files.example.com" required /></label>
-              <label>Tunnel Token<input id="cf-token" name="cf-token" type="password" autocomplete="off" placeholder="粘贴 Cloudflare Zero Trust Tunnel Token" required /></label>
-              <button class="primary-button" id="start-cf-named-tunnel" type="submit">连接 Cloudflare 固定域名</button>
-            </form>
-          </details>
-
-          <details class="self-hosted">
-            <summary>使用自己的服务器和域名</summary>
-            <p class="form-note">域名的 DNS 需指向服务器，服务器需开放 SSH、HTTP 和 HTTPS 端口，并允许 SSH 远程转发。Mac 使用系统 SSH 密钥或 SSH Agent 登录。</p>
-            <form id="self-hosted-form">
-              <label>SSH 服务器地址<input id="ssh-host" name="ssh-host" autocomplete="url" placeholder="server.example.com" required /></label>
-              <label>SSH 用户名<input id="ssh-user" name="ssh-user" autocomplete="username" placeholder="ubuntu" required /></label>
-              <div class="form-row">
-                <label>SSH 端口<input id="ssh-port" name="ssh-port" type="number" min="1" max="65535" value="22" required /></label>
-                <label>服务器回环端口<input id="remote-port" name="remote-port" type="number" min="1024" max="65535" value="18273" required /></label>
-              </div>
-              <label>HTTPS 域名<input id="public-domain" name="public-domain" autocomplete="url" placeholder="files.example.com" required /></label>
-              <p class="form-note">将下面这段内容加入服务器的 Caddy 配置，并重新加载 Caddy。</p>
-              <pre class="caddy-config"><code id="caddy-config">files.example.com {
+            <pre class="caddy-well"><code id="caddy-config">files.example.com {
     reverse_proxy 127.0.0.1:18273
 }</code></pre>
-              <p class="form-note">首次连接时，应用会记录服务器 SSH 指纹。连接前请确认服务器地址正确。</p>
-              <button class="primary-button" type="submit">连接自备服务器</button>
-            </form>
-          </details>
-
-          <div id="remote-address" class="remote-address" hidden>
-            <code id="remote-endpoint"></code>
-            <button class="icon-button" id="copy-remote-endpoint" type="button">复制</button>
-            <button class="icon-button" id="stop-tunnel" type="button">断开</button>
           </div>
-          <p id="tunnel-error" class="tunnel-error" role="status"></p>
-        </div>
-      </section>
 
-      <section class="panel governance-panel" aria-labelledby="governance-title">
-        <div class="panel-heading">
-          <div>
-            <h2 id="governance-title">OAuth 已授权客户端</h2>
-            <p>通过浏览器批准连接的云端 AI 客户端</p>
-          </div>
-          <button class="icon-button rotate-button" id="revoke-all-oauth" type="button" disabled>全部撤销</button>
-        </div>
-        <ul class="oauth-client-list" id="oauth-client-list" aria-live="polite">
-          <li class="empty-state compact-empty">暂无已授权的 OAuth 客户端</li>
-        </ul>
+          <p class="sheet-error" id="ssh-sheet-error" hidden></p>
 
-        <div class="panel-heading audit-heading">
-          <div>
-            <h2 id="audit-title">最近访问记录</h2>
-            <p>MCP 与 OAuth 接口请求审计（不含敏感令牌）</p>
+          <div class="sheet-footer">
+            <button class="pill-btn pill-secondary" type="button" data-close-sheet>取消</button>
+            <button class="pill-btn pill-primary" id="start-self-hosted-tunnel" type="submit">
+              连接服务器
+            </button>
           </div>
-          <div class="heading-actions">
-            <button class="icon-button rotate-button" id="refresh-logs" type="button">刷新</button>
-            <button class="icon-button rotate-button" id="clear-logs" type="button">清空</button>
-          </div>
-        </div>
-        <ul class="request-log-list" id="request-log-list" aria-labelledby="audit-title">
-          <li class="empty-state compact-empty">暂无请求记录</li>
-        </ul>
-      </section>
-
-      <footer class="app-footer">
-        <span id="message" role="status">正在连接本机服务…</span>
-        <span>关闭窗口后将在菜单栏后台继续运行 · 权限保存在此 Mac 上</span>
-      </footer>
-    </main>
+        </form>
+      </div>
+    </div>
   </body>
 </html>
