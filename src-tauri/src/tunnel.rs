@@ -2,14 +2,19 @@ use std::{
     fs,
     io::{BufRead, BufReader, pipe},
     net::IpAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::mcp::{INSTANCE_HEADER, RemoteHostAllowlist};
 
@@ -20,6 +25,13 @@ const CLOUDFLARE_MISSING_BIN_ERROR: &str =
 const SSH_VERIFY_ERROR: &str =
     "SSH 已连接，但 HTTPS 地址尚未转发到本机 MCP。请检查网络或服务器的域名、证书和 Caddy 配置。";
 const CLOUDFLARE_VERIFY_ERROR: &str = "Cloudflare 隧道已连接，但 HTTPS 地址尚未转发到本机 MCP。请检查网络或 Cloudflare Tunnel 域名转发配置。";
+const RECONNECTING_ERROR_MESSAGE: &str = "隧道连接中断，正在自动重连…";
+const DEFAULT_RECONNECT_BACKOFF_SECS: [u64; 5] = [2, 5, 10, 20, 30];
+
+type StatusListener = Arc<dyn Fn(TunnelStatus) + Send + Sync>;
+
+#[cfg(test)]
+type TestEndpointVerifier = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct TunnelManager {
@@ -27,6 +39,21 @@ pub struct TunnelManager {
     data_dir: PathBuf,
     local_port: u16,
     allowed_hosts: RemoteHostAllowlist,
+    listener: Arc<RwLock<Option<StatusListener>>>,
+    install_lock: Arc<Mutex<()>>,
+    next_generation: Arc<AtomicU64>,
+    #[cfg(test)]
+    reconnect_backoff: Arc<Mutex<Vec<Duration>>>,
+    #[cfg(test)]
+    test_verifier: Arc<RwLock<Option<TestEndpointVerifier>>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CloudflaredStatus {
+    pub installed: bool,
+    pub path: Option<String>,
+    pub managed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -72,13 +99,37 @@ struct StoredCloudflareNamedConfig {
     token: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DesiredTunnel {
+    Hosted,
+    SelfHosted(SelfHostedTunnelConfig),
+    CloudflareQuick,
+    CloudflareNamed { domain: String, token: String },
+}
+
 #[derive(Default)]
 struct TunnelState {
     generation: u64,
+    session_id: u64,
+    desired: Option<DesiredTunnel>,
+    connecting: bool,
+    reconnecting: bool,
     child: Option<Child>,
     provider: Option<String>,
     endpoint: Option<String>,
     error: Option<String>,
+}
+
+impl TunnelState {
+    fn snapshot(&self) -> TunnelStatus {
+        TunnelStatus {
+            connected: self.child.is_some(),
+            reconnecting: self.reconnecting,
+            provider: self.provider.clone(),
+            endpoint: self.endpoint.clone(),
+            error: self.error.clone(),
+        }
+    }
 }
 
 impl Drop for TunnelState {
@@ -90,13 +141,31 @@ impl Drop for TunnelState {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelStatus {
     pub connected: bool,
+    #[serde(default)]
+    pub reconnecting: bool,
     pub provider: Option<String>,
     pub endpoint: Option<String>,
     pub error: Option<String>,
+}
+
+struct ConnectedAttempt {
+    child: Child,
+    provider: String,
+    endpoint: String,
+    generation: u64,
+    activated_tx: mpsc::Sender<bool>,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 impl TunnelManager {
@@ -106,37 +175,42 @@ impl TunnelManager {
             data_dir,
             local_port,
             allowed_hosts,
+            listener: Arc::new(RwLock::new(None)),
+            install_lock: Arc::new(Mutex::new(())),
+            next_generation: Arc::new(AtomicU64::new(1)),
+            #[cfg(test)]
+            reconnect_backoff: Arc::new(Mutex::new(
+                DEFAULT_RECONNECT_BACKOFF_SECS
+                    .into_iter()
+                    .map(Duration::from_secs)
+                    .collect(),
+            )),
+            #[cfg(test)]
+            test_verifier: Arc::new(RwLock::new(None)),
         }
     }
 
+    pub fn set_status_listener(&self, listener: impl Fn(TunnelStatus) + Send + Sync + 'static) {
+        if let Ok(mut guard) = self.listener.write() {
+            *guard = Some(Arc::new(listener));
+        }
+    }
+
+    pub fn cloudflared_status(&self) -> CloudflaredStatus {
+        find_cloudflared_binary(&self.data_dir)
+    }
+
+    pub fn install_cloudflared(&self) -> Result<CloudflaredStatus, String> {
+        let _guard = self
+            .install_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.install_cloudflared_locked()
+    }
+
     pub fn start_hosted(&self) -> Result<TunnelStatus, String> {
-        let mut state = self.available_state()?;
-        let known_hosts = self.data_dir.join("localhost-run-known-hosts");
-        fs::create_dir_all(&self.data_dir).map_err(|error| error.to_string())?;
-        fs::write(&known_hosts, LOCALHOST_RUN_HOST_KEY).map_err(|error| error.to_string())?;
-        self.start_process(
-            &mut state,
-            "localhost.run",
-            vec![
-                "-T".into(),
-                "-F".into(),
-                "/dev/null".into(),
-                "-o".into(),
-                format!("UserKnownHostsFile={known_hosts:?}"),
-                "-o".into(),
-                "GlobalKnownHostsFile=/dev/null".into(),
-                "-o".into(),
-                "HostKeyAlgorithms=ssh-ed25519".into(),
-                "-o".into(),
-                "StrictHostKeyChecking=yes".into(),
-                "-o".into(),
-                "PubkeyAuthentication=no".into(),
-                "-R".into(),
-                format!("80:127.0.0.1:{}", self.local_port),
-                "nokey@localhost.run".into(),
-            ],
-            hosted_endpoint,
-        )
+        let session_id = self.begin_start()?;
+        self.finish_initial_start(session_id, DesiredTunnel::Hosted)
     }
 
     pub fn start_self_hosted(
@@ -154,46 +228,19 @@ impl TunnelManager {
         if remote_port < 1024 {
             return Err("远程转发端口必须大于 1023".into());
         }
-        let mut state = self.available_state()?;
-        self.save_self_hosted_config(&SelfHostedTunnelConfig {
-            ssh_host: ssh_host.clone(),
-            ssh_user: ssh_user.clone(),
+        let validated = SelfHostedTunnelConfig {
+            ssh_host,
+            ssh_user,
             ssh_port,
-            domain: domain.clone(),
+            domain,
             remote_port,
-        })?;
-
-        let endpoint = format!("https://{domain}/mcp");
-        let forwarding = format!(
-            "listen 127.0.0.1:{remote_port}, connect 127.0.0.1:{}",
-            self.local_port
-        );
-        self.start_process(
-            &mut state,
-            "自备服务器",
-            vec![
-                "-N".into(),
-                "-T".into(),
-                "-p".into(),
-                ssh_port.to_string(),
-                "-o".into(),
-                "StrictHostKeyChecking=accept-new".into(),
-                "-o".into(),
-                format!(
-                    "UserKnownHostsFile={:?} ~/.ssh/known_hosts ~/.ssh/known_hosts2",
-                    self.data_dir.join("self-hosted-known-hosts")
-                ),
-                "-v".into(),
-                "-R".into(),
-                format!("127.0.0.1:{remote_port}:127.0.0.1:{}", self.local_port),
-                format!("{ssh_user}@{ssh_host}"),
-            ],
-            move |line| {
-                line.strip_prefix("debug1: remote forward success for: ")
-                    .filter(|mapping| *mapping == forwarding)
-                    .map(|_| endpoint.clone())
-            },
-        )
+        };
+        let session_id = self.begin_start()?;
+        if let Err(error) = self.save_self_hosted_config(&validated) {
+            self.fail_initial_start(session_id, &error);
+            return Err(error);
+        }
+        self.finish_initial_start(session_id, DesiredTunnel::SelfHosted(validated))
     }
 
     pub fn status(&self) -> TunnelStatus {
@@ -204,36 +251,43 @@ impl TunnelManager {
             .is_some_and(|child| child.try_wait().ok().flatten().is_some())
         {
             state.child = None;
-            state.provider = None;
             state.endpoint = None;
             self.allowed_hosts.clear();
-            state.error = Some("隧道进程已退出".into());
+            if state.desired.is_some() {
+                state.reconnecting = true;
+                if state.error.is_none() {
+                    state.error = Some(RECONNECTING_ERROR_MESSAGE.into());
+                }
+            } else {
+                state.provider = None;
+                state.reconnecting = false;
+                state.error = Some("隧道进程已退出".into());
+            }
         }
-        TunnelStatus {
-            connected: state.child.is_some(),
-            provider: state.provider.clone(),
-            endpoint: state.endpoint.clone(),
-            error: state.error.clone(),
-        }
+        state.snapshot()
     }
 
     pub fn stop(&self) -> TunnelStatus {
-        let mut state = self.state.lock().unwrap();
-        self.allowed_hosts.clear();
-        let generation = state.generation.wrapping_add(1);
-        *state = TunnelState {
-            generation,
-            child: None,
-            provider: None,
-            endpoint: None,
-            error: None,
+        let snapshot = {
+            let mut state = self.state.lock().unwrap();
+            self.allowed_hosts.clear();
+            let generation = self.allocate_generation();
+            let session_id = state.session_id.wrapping_add(1);
+            *state = TunnelState {
+                generation,
+                session_id,
+                desired: None,
+                connecting: false,
+                reconnecting: false,
+                child: None,
+                provider: None,
+                endpoint: None,
+                error: None,
+            };
+            state.snapshot()
         };
-        TunnelStatus {
-            connected: false,
-            provider: None,
-            endpoint: None,
-            error: None,
-        }
+        emit_status(&self.listener, snapshot.clone());
+        snapshot
     }
 
     pub fn self_hosted_config(&self) -> Result<SelfHostedTunnelConfig, String> {
@@ -247,21 +301,13 @@ impl TunnelManager {
     }
 
     pub fn start_cloudflare_quick(&self) -> Result<TunnelStatus, String> {
-        let mut state = self.available_state()?;
-        let mut command = Command::new(cloudflared_binary());
-        command
-            .args([
-                "tunnel",
-                "--no-autoupdate",
-                "--url",
-                &format!("http://127.0.0.1:{}", self.local_port),
-            ])
-            .env_remove("TUNNEL_TOKEN");
-        self.start_cloudflare_command(
-            &mut state,
-            "Cloudflare 临时隧道",
-            command,
-            cloudflare_quick_endpoint,
+        self.ensure_can_start()?;
+        let binary = self.ensure_cloudflared_binary()?;
+        let session_id = self.begin_start()?;
+        self.finish_initial_start_with_binary(
+            session_id,
+            DesiredTunnel::CloudflareQuick,
+            Some(binary),
         )
     }
 
@@ -280,20 +326,22 @@ impl TunnelManager {
             validate_cloudflare_token(&config.token)?
         };
 
-        let mut state = self.available_state()?;
-        self.save_cloudflare_named_config(&StoredCloudflareNamedConfig {
+        self.ensure_can_start()?;
+        let binary = self.ensure_cloudflared_binary()?;
+        let session_id = self.begin_start()?;
+        if let Err(error) = self.save_cloudflare_named_config(&StoredCloudflareNamedConfig {
             domain: domain.clone(),
             token: token.clone(),
-        })?;
+        }) {
+            self.fail_initial_start(session_id, &error);
+            return Err(error);
+        }
 
-        let endpoint = format!("https://{domain}/mcp");
-        let mut command = Command::new(cloudflared_binary());
-        command
-            .args(["tunnel", "--no-autoupdate", "run"])
-            .env("TUNNEL_TOKEN", &token);
-        self.start_cloudflare_command(&mut state, "Cloudflare 固定域名", command, move |line| {
-            cloudflare_named_registered(line).then(|| endpoint.clone())
-        })
+        self.finish_initial_start_with_binary(
+            session_id,
+            DesiredTunnel::CloudflareNamed { domain, token },
+            Some(binary),
+        )
     }
 
     pub fn cloudflare_named_config(&self) -> Result<CloudflareNamedConfigView, String> {
@@ -302,6 +350,154 @@ impl TunnelManager {
             domain: stored.domain,
             has_token: !stored.token.trim().is_empty(),
         })
+    }
+
+    fn install_cloudflared_locked(&self) -> Result<CloudflaredStatus, String> {
+        let asset_name = cloudflared_release_asset_name();
+        let custom_url = std::env::var("SHARE_FILE_MCP_CLOUDFLARED_TGZ_URL")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+
+        let (download_url, expected_sha256) = match custom_url {
+            Some(url) => (url, None),
+            None => (
+                format!(
+                    "https://github.com/cloudflare/cloudflared/releases/latest/download/{asset_name}"
+                ),
+                fetch_github_release_sha256(asset_name),
+            ),
+        };
+
+        self.install_cloudflared_from_url(&download_url, asset_name, expected_sha256.as_deref())
+    }
+
+    fn install_cloudflared_from_url(
+        &self,
+        download_url: &str,
+        asset_name: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<CloudflaredStatus, String> {
+        let bin_dir = self.data_dir.join("bin");
+        fs::create_dir_all(&bin_dir).map_err(|error| format!("无法创建组件目录：{error}"))?;
+
+        let temp_dir = bin_dir.join(format!(
+            ".cloudflared-install-{}-{}",
+            std::process::id(),
+            unique_timestamp_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).map_err(|error| format!("无法创建临时安装目录：{error}"))?;
+        let _cleanup = TempDirGuard(temp_dir.clone());
+
+        let archive_path = temp_dir.join(asset_name);
+        let download = Command::new("/usr/bin/curl")
+            .args([
+                "--disable",
+                "-fL",
+                "-sS",
+                "--proto",
+                "=https,file",
+                "--max-time",
+                "180",
+                "-o",
+            ])
+            .arg(&archive_path)
+            .arg(download_url)
+            .output()
+            .map_err(|error| format!("无法调用 curl 下载 cloudflared：{error}"))?;
+        if !download.status.success() {
+            let stderr = String::from_utf8_lossy(&download.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "下载 cloudflared 组件失败，请检查网络连接".into()
+            } else {
+                format!("下载 cloudflared 组件失败：{stderr}")
+            });
+        }
+
+        if let Some(expected) = expected_sha256 {
+            let archive_bytes = fs::read(&archive_path)
+                .map_err(|error| format!("无法读取下载的 cloudflared 安装包：{error}"))?;
+            verify_sha256_digest(&archive_bytes, expected)?;
+        }
+
+        let extract = Command::new("/usr/bin/tar")
+            .arg("-xzf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&temp_dir)
+            .arg("cloudflared")
+            .output()
+            .map_err(|error| format!("无法解压 cloudflared 安装包：{error}"))?;
+        if !extract.status.success() {
+            let stderr = String::from_utf8_lossy(&extract.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "解压 cloudflared 安装包失败".into()
+            } else {
+                format!("解压 cloudflared 安装包失败：{stderr}")
+            });
+        }
+
+        let extracted_bin = temp_dir.join("cloudflared");
+        let metadata = fs::symlink_metadata(&extracted_bin)
+            .map_err(|error| format!("解压后未找到 cloudflared 可执行文件：{error}"))?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err("解压后的 cloudflared 文件类型无效".into());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&extracted_bin, fs::Permissions::from_mode(0o755))
+                .map_err(|error| format!("无法设置 cloudflared 可执行权限：{error}"))?;
+        }
+
+        let version_check = Command::new(&extracted_bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("无法验证下载的 cloudflared 组件：{error}"))?;
+        if !version_check.status.success() {
+            return Err("下载的 cloudflared 组件自检失败".into());
+        }
+
+        let dest_path = managed_cloudflared_path(&self.data_dir);
+        fs::rename(&extracted_bin, &dest_path)
+            .map_err(|error| format!("无法安装 cloudflared 组件：{error}"))?;
+
+        Ok(CloudflaredStatus {
+            installed: true,
+            path: Some(dest_path.to_string_lossy().into_owned()),
+            managed: true,
+        })
+    }
+
+    fn ensure_cloudflared_binary(&self) -> Result<PathBuf, String> {
+        if let Some(explicit) = explicit_cloudflared_env() {
+            return Ok(explicit);
+        }
+        let status = self.cloudflared_status();
+        if status.installed {
+            return Ok(PathBuf::from(
+                status.path.unwrap_or_else(|| "cloudflared".into()),
+            ));
+        }
+
+        let _guard = self
+            .install_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rechecked = self.cloudflared_status();
+        if rechecked.installed {
+            return Ok(PathBuf::from(
+                rechecked.path.unwrap_or_else(|| "cloudflared".into()),
+            ));
+        }
+        let installed = self.install_cloudflared_locked()?;
+        Ok(PathBuf::from(
+            installed
+                .path
+                .ok_or_else(|| CLOUDFLARE_MISSING_BIN_ERROR.to_string())?,
+        ))
     }
 
     fn load_cloudflare_named_config(&self) -> Result<StoredCloudflareNamedConfig, String> {
@@ -361,7 +557,11 @@ impl TunnelManager {
         fs::rename(temporary_path, config_path).map_err(|error| error.to_string())
     }
 
-    fn available_state(&self) -> Result<std::sync::MutexGuard<'_, TunnelState>, String> {
+    fn allocate_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn ensure_can_start(&self) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         if let Some(child) = state.child.as_mut()
             && child
@@ -371,25 +571,221 @@ impl TunnelManager {
         {
             return Err("请先断开当前隧道".into());
         }
+        if state.connecting {
+            return Err("请先断开当前隧道".into());
+        }
+        Ok(())
+    }
+
+    fn begin_start(&self) -> Result<u64, String> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(child) = state.child.as_mut()
+            && child
+                .try_wait()
+                .map_err(|error| error.to_string())?
+                .is_none()
+        {
+            return Err("请先断开当前隧道".into());
+        }
+        if state.connecting {
+            return Err("请先断开当前隧道".into());
+        }
         self.allowed_hosts.clear();
-        let generation = state.generation.wrapping_add(1);
+        let generation = self.allocate_generation();
+        let session_id = state.session_id.wrapping_add(1);
         *state = TunnelState {
             generation,
+            session_id,
+            desired: None,
+            connecting: true,
+            reconnecting: false,
             child: None,
             provider: None,
             endpoint: None,
             error: None,
         };
-        Ok(state)
+        Ok(session_id)
     }
 
-    fn start_process(
+    fn fail_initial_start(&self, session_id: u64, error: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.session_id == session_id {
+            state.connecting = false;
+            state.error = Some(error.to_string());
+        }
+    }
+
+    fn finish_initial_start(
         &self,
-        state: &mut TunnelState,
+        session_id: u64,
+        desired: DesiredTunnel,
+    ) -> Result<TunnelStatus, String> {
+        self.finish_initial_start_with_binary(session_id, desired, None)
+    }
+
+    fn finish_initial_start_with_binary(
+        &self,
+        session_id: u64,
+        desired: DesiredTunnel,
+        pre_resolved_cloudflared: Option<PathBuf>,
+    ) -> Result<TunnelStatus, String> {
+        let attempt = self.connect_desired(session_id, &desired, pre_resolved_cloudflared);
+        match attempt {
+            Ok(mut connected) => {
+                let snapshot = {
+                    let mut state = self.state.lock().unwrap();
+                    if state.session_id != session_id {
+                        let _ = connected.activated_tx.send(false);
+                        let _ = connected.child.kill();
+                        let _ = connected.child.wait();
+                        return Err("隧道连接已取消".into());
+                    }
+                    state.generation = connected.generation;
+                    state.connecting = false;
+                    state.reconnecting = false;
+                    state.desired = Some(desired);
+                    state.child = Some(connected.child);
+                    state.provider = Some(connected.provider);
+                    state.endpoint = Some(connected.endpoint);
+                    state.error = None;
+                    state.snapshot()
+                };
+                emit_status(&self.listener, snapshot.clone());
+                let _ = connected.activated_tx.send(true);
+                Ok(snapshot)
+            }
+            Err(error) => {
+                let mut state = self.state.lock().unwrap();
+                if state.session_id == session_id {
+                    self.allowed_hosts.clear();
+                    state.connecting = false;
+                    state.error = Some(error.clone());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn connect_desired(
+        &self,
+        session_id: u64,
+        desired: &DesiredTunnel,
+        pre_resolved_cloudflared: Option<PathBuf>,
+    ) -> Result<ConnectedAttempt, String> {
+        match desired {
+            DesiredTunnel::Hosted => {
+                let known_hosts = self.data_dir.join("localhost-run-known-hosts");
+                fs::create_dir_all(&self.data_dir).map_err(|error| error.to_string())?;
+                fs::write(&known_hosts, LOCALHOST_RUN_HOST_KEY)
+                    .map_err(|error| error.to_string())?;
+                self.start_ssh_attempt(
+                    session_id,
+                    "localhost.run",
+                    vec![
+                        "-T".into(),
+                        "-F".into(),
+                        "/dev/null".into(),
+                        "-o".into(),
+                        format!("UserKnownHostsFile={known_hosts:?}"),
+                        "-o".into(),
+                        "GlobalKnownHostsFile=/dev/null".into(),
+                        "-o".into(),
+                        "HostKeyAlgorithms=ssh-ed25519".into(),
+                        "-o".into(),
+                        "StrictHostKeyChecking=yes".into(),
+                        "-o".into(),
+                        "PubkeyAuthentication=no".into(),
+                        "-R".into(),
+                        format!("80:127.0.0.1:{}", self.local_port),
+                        "nokey@localhost.run".into(),
+                    ],
+                    hosted_endpoint,
+                )
+            }
+            DesiredTunnel::SelfHosted(config) => {
+                let endpoint = format!("https://{}/mcp", config.domain);
+                let forwarding = format!(
+                    "listen 127.0.0.1:{}, connect 127.0.0.1:{}",
+                    config.remote_port, self.local_port
+                );
+                self.start_ssh_attempt(
+                    session_id,
+                    "自备服务器",
+                    vec![
+                        "-N".into(),
+                        "-T".into(),
+                        "-p".into(),
+                        config.ssh_port.to_string(),
+                        "-o".into(),
+                        "StrictHostKeyChecking=accept-new".into(),
+                        "-o".into(),
+                        format!(
+                            "UserKnownHostsFile={:?} ~/.ssh/known_hosts ~/.ssh/known_hosts2",
+                            self.data_dir.join("self-hosted-known-hosts")
+                        ),
+                        "-v".into(),
+                        "-R".into(),
+                        format!(
+                            "127.0.0.1:{}:127.0.0.1:{}",
+                            config.remote_port, self.local_port
+                        ),
+                        format!("{}@{}", config.ssh_user, config.ssh_host),
+                    ],
+                    move |line| {
+                        line.strip_prefix("debug1: remote forward success for: ")
+                            .filter(|mapping| *mapping == forwarding)
+                            .map(|_| endpoint.clone())
+                    },
+                )
+            }
+            DesiredTunnel::CloudflareQuick => {
+                let binary = match pre_resolved_cloudflared {
+                    Some(path) => path,
+                    None => self.ensure_cloudflared_binary()?,
+                };
+                let mut command = Command::new(binary);
+                command
+                    .args([
+                        "tunnel",
+                        "--no-autoupdate",
+                        "--url",
+                        &format!("http://127.0.0.1:{}", self.local_port),
+                    ])
+                    .env_remove("TUNNEL_TOKEN");
+                self.start_cloudflare_attempt(
+                    session_id,
+                    "Cloudflare 临时隧道",
+                    command,
+                    cloudflare_quick_endpoint,
+                )
+            }
+            DesiredTunnel::CloudflareNamed { domain, token } => {
+                let binary = match pre_resolved_cloudflared {
+                    Some(path) => path,
+                    None => self.ensure_cloudflared_binary()?,
+                };
+                let endpoint = format!("https://{domain}/mcp");
+                let mut command = Command::new(binary);
+                command
+                    .args(["tunnel", "--no-autoupdate", "run"])
+                    .env("TUNNEL_TOKEN", token);
+                self.start_cloudflare_attempt(
+                    session_id,
+                    "Cloudflare 固定域名",
+                    command,
+                    move |line| cloudflare_named_registered(line).then(|| endpoint.clone()),
+                )
+            }
+        }
+    }
+
+    fn start_ssh_attempt(
+        &self,
+        session_id: u64,
         provider: &str,
         arguments: Vec<String>,
         endpoint_from_line: impl Fn(&str) -> Option<String> + Send + 'static,
-    ) -> Result<TunnelStatus, String> {
+    ) -> Result<ConnectedAttempt, String> {
         let mut command = Command::new("/usr/bin/ssh");
         command
             .args([
@@ -415,7 +811,7 @@ impl TunnelManager {
             .args(arguments)
             .env("LC_ALL", "C");
         self.spawn_and_verify_tunnel(
-            state,
+            session_id,
             provider,
             command,
             |error| format!("无法启动系统 SSH：{error}"),
@@ -426,15 +822,15 @@ impl TunnelManager {
         )
     }
 
-    fn start_cloudflare_command(
+    fn start_cloudflare_attempt(
         &self,
-        state: &mut TunnelState,
+        session_id: u64,
         provider: &str,
         command: Command,
         endpoint_from_line: impl Fn(&str) -> Option<String> + Send + 'static,
-    ) -> Result<TunnelStatus, String> {
+    ) -> Result<ConnectedAttempt, String> {
         self.spawn_and_verify_tunnel(
-            state,
+            session_id,
             provider,
             command,
             |error| {
@@ -454,7 +850,7 @@ impl TunnelManager {
     #[allow(clippy::too_many_arguments)]
     fn spawn_and_verify_tunnel(
         &self,
-        state: &mut TunnelState,
+        session_id: u64,
         provider: &str,
         mut command: Command,
         map_spawn_error: impl FnOnce(std::io::Error) -> String,
@@ -462,9 +858,8 @@ impl TunnelManager {
         disconnected_message: &str,
         verify_error_message: &str,
         endpoint_from_line: impl Fn(&str) -> Option<String> + Send + 'static,
-    ) -> Result<TunnelStatus, String> {
-        let generation = state.generation.wrapping_add(1);
-        state.generation = generation;
+    ) -> Result<ConnectedAttempt, String> {
+        let generation = self.allocate_generation();
         let (reader, writer) = pipe().map_err(|error| error.to_string())?;
         let child_result = command
             .stdin(Stdio::null())
@@ -473,9 +868,10 @@ impl TunnelManager {
             .spawn();
         drop(command);
         let mut child = child_result.map_err(map_spawn_error)?;
+
         let (sender, receiver) = mpsc::channel::<HandshakeMessage>();
-        let state_handle = Arc::clone(&self.state);
-        let allowed_hosts = self.allowed_hosts.clone();
+        let (activated_tx, activated_rx) = mpsc::channel::<bool>();
+        let manager = self.clone();
         thread::spawn(move || {
             let mut handshake_sender = Some(sender);
             for line in BufReader::new(reader).lines().map_while(Result::ok) {
@@ -486,24 +882,41 @@ impl TunnelManager {
                     } else {
                         let _ = tx.send(HandshakeMessage::Line(line));
                     }
-                } else if let Some(next_endpoint) = endpoint_from_line(&line) {
-                    apply_rotated_endpoint(
-                        &state_handle,
-                        &allowed_hosts,
+                } else if let Some(next_endpoint) = endpoint_from_line(&line)
+                    && let Some(rotated_status) = apply_rotated_endpoint_status(
+                        &manager.state,
+                        &manager.allowed_hosts,
                         generation,
                         next_endpoint,
-                    );
+                    )
+                {
+                    emit_status(&manager.listener, rotated_status);
                 }
             }
+
+            if handshake_sender.is_some() {
+                return;
+            }
+            if !matches!(activated_rx.recv(), Ok(true)) {
+                return;
+            }
+            manager.handle_unexpected_tunnel_exit(generation);
         });
 
         let started = Instant::now();
         let mut last_error: Option<String> = None;
         let endpoint = loop {
+            if !self.is_session_active(session_id) {
+                break Err("隧道连接已取消".into());
+            }
             let remaining = Duration::from_secs(30).saturating_sub(started.elapsed());
-            match receiver.recv_timeout(remaining) {
+            if remaining.is_zero() {
+                break Err(timeout_message.into());
+            }
+            let wait_slice = remaining.min(Duration::from_millis(100));
+            match receiver.recv_timeout(wait_slice) {
                 Ok(HandshakeMessage::Endpoint(endpoint)) => {
-                    break self.verify_endpoint(endpoint).map_err(|error| {
+                    break self.verify_endpoint(session_id, endpoint).map_err(|error| {
                         if error == SSH_VERIFY_ERROR {
                             verify_error_message.to_string()
                         } else {
@@ -528,7 +941,9 @@ impl TunnelManager {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    break Err(timeout_message.into());
+                    if started.elapsed() >= Duration::from_secs(30) {
+                        break Err(timeout_message.into());
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     break Err(last_error.unwrap_or_else(|| disconnected_message.into()));
@@ -539,31 +954,179 @@ impl TunnelManager {
         let endpoint = match endpoint {
             Ok(endpoint) => endpoint,
             Err(error) => {
+                let _ = activated_tx.send(false);
                 let _ = child.kill();
                 let _ = child.wait();
-                self.allowed_hosts.clear();
-                state.error = Some(error.clone());
+                self.clear_hosts_for_session(session_id);
                 return Err(error);
             }
         };
-        state.child = Some(child);
-        state.provider = Some(provider.into());
-        state.endpoint = Some(endpoint);
-        state.error = None;
-        Ok(TunnelStatus {
-            connected: true,
-            provider: state.provider.clone(),
-            endpoint: state.endpoint.clone(),
-            error: None,
+
+        Ok(ConnectedAttempt {
+            child,
+            provider: provider.into(),
+            endpoint,
+            generation,
+            activated_tx,
         })
     }
 
-    fn verify_endpoint(&self, endpoint: String) -> Result<String, String> {
-        let host = url_host(&endpoint).ok_or("隧道返回了无效的地址")?;
+    fn handle_unexpected_tunnel_exit(&self, generation: u64) {
+        let (session_id, desired, drop_status) = {
+            let mut guard = self.state.lock().unwrap();
+            if guard.generation != generation {
+                return;
+            }
+            let Some(desired) = guard.desired.clone() else {
+                return;
+            };
+            if let Some(mut child) = guard.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.allowed_hosts.clear();
+            guard.reconnecting = true;
+            guard.endpoint = None;
+            guard.error = Some(RECONNECTING_ERROR_MESSAGE.into());
+            (guard.session_id, desired, guard.snapshot())
+        };
+
+        emit_status(&self.listener, drop_status);
+        self.run_reconnect_loop(session_id, desired);
+    }
+
+    fn run_reconnect_loop(&self, session_id: u64, desired: DesiredTunnel) {
+        let schedule = self.reconnect_backoff_schedule();
+        let mut attempt_index = 0usize;
+
+        loop {
+            let delay = schedule
+                .get(attempt_index)
+                .or_else(|| schedule.last())
+                .copied()
+                .unwrap_or(Duration::from_secs(30));
+
+            if !self.sleep_reconnect_backoff(session_id, delay) {
+                return;
+            }
+
+            match self.connect_desired(session_id, &desired, None) {
+                Ok(mut connected) => {
+                    let snapshot = {
+                        let mut guard = self.state.lock().unwrap();
+                        if guard.session_id != session_id
+                            || guard.desired.is_none()
+                            || !guard.reconnecting
+                        {
+                            drop(guard);
+                            let _ = connected.activated_tx.send(false);
+                            let _ = connected.child.kill();
+                            let _ = connected.child.wait();
+                            return;
+                        }
+                        guard.generation = connected.generation;
+                        guard.child = Some(connected.child);
+                        guard.provider = Some(connected.provider);
+                        guard.endpoint = Some(connected.endpoint);
+                        guard.reconnecting = false;
+                        guard.error = None;
+                        guard.snapshot()
+                    };
+                    emit_status(&self.listener, snapshot);
+                    let _ = connected.activated_tx.send(true);
+                    return;
+                }
+                Err(err) => {
+                    let fail_status = {
+                        let mut guard = self.state.lock().unwrap();
+                        if guard.session_id != session_id
+                            || guard.desired.is_none()
+                            || !guard.reconnecting
+                        {
+                            return;
+                        }
+                        self.allowed_hosts.clear();
+                        guard.error = Some(format!("自动重连失败（即将重试）：{err}"));
+                        guard.snapshot()
+                    };
+                    emit_status(&self.listener, fail_status);
+                    attempt_index = attempt_index.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn reconnect_backoff_schedule(&self) -> Vec<Duration> {
+        #[cfg(test)]
+        {
+            return self.reconnect_backoff.lock().unwrap().clone();
+        }
+        #[cfg(not(test))]
+        {
+            DEFAULT_RECONNECT_BACKOFF_SECS
+                .into_iter()
+                .map(Duration::from_secs)
+                .collect()
+        }
+    }
+
+    fn sleep_reconnect_backoff(&self, session_id: u64, total: Duration) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < total {
+            if !self.is_reconnect_session_active(session_id) {
+                return false;
+            }
+            let remaining = total.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+        self.is_reconnect_session_active(session_id)
+    }
+
+    fn is_session_active(&self, session_id: u64) -> bool {
+        self.state.lock().unwrap().session_id == session_id
+    }
+
+    fn is_reconnect_session_active(&self, session_id: u64) -> bool {
+        let guard = self.state.lock().unwrap();
+        guard.session_id == session_id && guard.desired.is_some() && guard.reconnecting
+    }
+
+    fn allow_host_for_session(&self, session_id: u64, host: String) -> bool {
+        let guard = self.state.lock().unwrap();
+        if guard.session_id != session_id {
+            return false;
+        }
         self.allowed_hosts.allow(host);
+        true
+    }
+
+    fn clear_hosts_for_session(&self, session_id: u64) {
+        let guard = self.state.lock().unwrap();
+        if guard.session_id == session_id {
+            self.allowed_hosts.clear();
+        }
+    }
+
+    fn verify_endpoint(&self, session_id: u64, endpoint: String) -> Result<String, String> {
+        let host = url_host(&endpoint).ok_or("隧道返回了无效的地址")?;
+        if !self.allow_host_for_session(session_id, host) {
+            return Err("隧道连接已取消".into());
+        }
+
+        #[cfg(test)]
+        if let Some(verifier) = self.test_verifier.read().ok().and_then(|v| v.clone()) {
+            return verifier(&endpoint).map(|()| endpoint);
+        }
+
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut attempt = 0u32;
         loop {
+            if !self.is_session_active(session_id) {
+                return Err("隧道连接已取消".into());
+            }
             attempt += 1;
             let probe = Command::new("/usr/bin/curl")
                 .args([
@@ -601,9 +1164,27 @@ impl TunnelManager {
             if attempt >= 8 || Instant::now() >= deadline {
                 break;
             }
-            thread::sleep(Duration::from_secs(1));
+            for _ in 0..10 {
+                if !self.is_session_active(session_id) {
+                    return Err("隧道连接已取消".into());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
         }
         Err(SSH_VERIFY_ERROR.into())
+    }
+
+    #[cfg(test)]
+    fn set_test_reconnect_backoff(&self, schedule: Vec<Duration>) {
+        *self.reconnect_backoff.lock().unwrap() = schedule;
+    }
+
+    #[cfg(test)]
+    fn set_test_verifier(
+        &self,
+        verifier: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        *self.test_verifier.write().unwrap() = Some(Arc::new(verifier));
     }
 }
 
@@ -612,35 +1193,67 @@ enum HandshakeMessage {
     Line(String),
 }
 
+fn emit_status(listener: &RwLock<Option<StatusListener>>, status: TunnelStatus) {
+    let callback = listener.read().ok().and_then(|guard| guard.clone());
+    if let Some(callback) = callback {
+        callback(status);
+    }
+}
+
+fn apply_rotated_endpoint_status(
+    state: &Mutex<TunnelState>,
+    allowed_hosts: &RemoteHostAllowlist,
+    generation: u64,
+    next_endpoint: String,
+) -> Option<TunnelStatus> {
+    let host = url_host(&next_endpoint)?;
+    let mut guard = state.lock().unwrap();
+    if guard.generation != generation || guard.child.is_none() {
+        return None;
+    }
+    if guard.endpoint.as_deref() == Some(next_endpoint.as_str()) {
+        return None;
+    }
+    allowed_hosts.allow(host);
+    guard.endpoint = Some(next_endpoint);
+    guard.error = None;
+    Some(guard.snapshot())
+}
+
+#[cfg(test)]
 fn apply_rotated_endpoint(
     state: &Mutex<TunnelState>,
     allowed_hosts: &RemoteHostAllowlist,
     generation: u64,
     next_endpoint: String,
 ) -> bool {
-    let Some(host) = url_host(&next_endpoint) else {
-        return false;
-    };
-    let mut guard = state.lock().unwrap();
-    if guard.generation != generation || guard.child.is_none() {
-        return false;
-    }
-    if guard.endpoint.as_deref() == Some(next_endpoint.as_str()) {
-        return false;
-    }
-    allowed_hosts.allow(host);
-    guard.endpoint = Some(next_endpoint);
-    guard.error = None;
-    true
+    apply_rotated_endpoint_status(state, allowed_hosts, generation, next_endpoint).is_some()
 }
 
-fn cloudflared_binary() -> PathBuf {
-    if let Ok(explicit) = std::env::var("SHARE_FILE_MCP_CLOUDFLARED_BIN") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+fn managed_cloudflared_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("bin").join("cloudflared")
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
     }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+fn explicit_cloudflared_env() -> Option<PathBuf> {
+    let explicit = std::env::var("SHARE_FILE_MCP_CLOUDFLARED_BIN").ok()?;
+    let trimmed = explicit.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+fn default_system_cloudflared_candidates() -> Vec<PathBuf> {
     let mut candidates = vec![
         PathBuf::from("/opt/homebrew/bin/cloudflared"),
         PathBuf::from("/usr/local/bin/cloudflared"),
@@ -648,12 +1261,170 @@ fn cloudflared_binary() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
         candidates.push(PathBuf::from(home).join(".local/bin/cloudflared"));
     }
-    for candidate in candidates {
-        if candidate.is_file() {
-            return candidate;
+    candidates
+}
+
+fn find_cloudflared_on_path() -> Option<PathBuf> {
+    if let Ok(output) = Command::new("/usr/bin/which")
+        .arg("cloudflared")
+        .stdin(Stdio::null())
+        .output()
+        && output.status.success()
+    {
+        let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !resolved.is_empty() {
+            let candidate = PathBuf::from(resolved);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
         }
     }
-    PathBuf::from("cloudflared")
+
+    Command::new("cloudflared")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()
+        .filter(|status| status.success())
+        .map(|_| PathBuf::from("cloudflared"))
+}
+
+fn find_cloudflared_binary(data_dir: &Path) -> CloudflaredStatus {
+    find_cloudflared_binary_with(
+        data_dir,
+        explicit_cloudflared_env(),
+        &default_system_cloudflared_candidates(),
+        true,
+    )
+}
+
+fn find_cloudflared_binary_with(
+    data_dir: &Path,
+    explicit_env: Option<PathBuf>,
+    system_candidates: &[PathBuf],
+    search_path: bool,
+) -> CloudflaredStatus {
+    let managed_path = managed_cloudflared_path(data_dir);
+
+    if let Some(explicit) = explicit_env
+        && is_executable_file(&explicit)
+    {
+        let is_managed = explicit == managed_path;
+        return CloudflaredStatus {
+            installed: true,
+            path: Some(explicit.to_string_lossy().into_owned()),
+            managed: is_managed,
+        };
+    }
+
+    if is_executable_file(&managed_path) {
+        return CloudflaredStatus {
+            installed: true,
+            path: Some(managed_path.to_string_lossy().into_owned()),
+            managed: true,
+        };
+    }
+
+    for candidate in system_candidates {
+        if is_executable_file(candidate) {
+            return CloudflaredStatus {
+                installed: true,
+                path: Some(candidate.to_string_lossy().into_owned()),
+                managed: false,
+            };
+        }
+    }
+
+    if search_path && let Some(path_bin) = find_cloudflared_on_path() {
+        let is_managed = path_bin == managed_path;
+        return CloudflaredStatus {
+            installed: true,
+            path: Some(path_bin.to_string_lossy().into_owned()),
+            managed: is_managed,
+        };
+    }
+
+    CloudflaredStatus {
+        installed: false,
+        path: None,
+        managed: false,
+    }
+}
+
+fn cloudflared_release_asset_name() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "cloudflared-darwin-arm64.tgz"
+    } else {
+        "cloudflared-darwin-amd64.tgz"
+    }
+}
+
+fn fetch_github_release_sha256(asset_name: &str) -> Option<String> {
+    let output = Command::new("/usr/bin/curl")
+        .args([
+            "--disable",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "-fsSL",
+            "--max-time",
+            "15",
+            "-H",
+            "User-Agent: Share-File-MCP",
+            "https://api.github.com/repos/cloudflare/cloudflared/releases/latest",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let body = std::str::from_utf8(&output.stdout).ok()?;
+    extract_github_asset_sha256(body, asset_name)
+}
+
+fn extract_github_asset_sha256(release_json: &str, asset_name: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(release_json).ok()?;
+    let assets = parsed.get("assets")?.as_array()?;
+    for asset in assets {
+        if asset.get("name").and_then(serde_json::Value::as_str) != Some(asset_name) {
+            continue;
+        }
+        let digest = asset.get("digest").and_then(serde_json::Value::as_str)?;
+        let hex = digest
+            .strip_prefix("sha256:")
+            .or_else(|| digest.strip_prefix("SHA256:"))?
+            .trim();
+        if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Some(hex.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn verify_sha256_digest(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    let actual_hex = hex_encode(Sha256::digest(bytes).as_slice());
+    if !actual_hex.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err("cloudflared 安装包 SHA-256 校验失败，文件可能已损坏或被篡改".into());
+    }
+    Ok(())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn unique_timestamp_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
 }
 
 fn cloudflare_quick_endpoint(line: &str) -> Option<String> {
@@ -783,36 +1554,61 @@ fn validate_domain(domain: &str) -> Result<String, String> {
 mod tests {
     use std::{
         fs,
-        path::PathBuf,
-        sync::{Mutex, MutexGuard},
+        path::{Path, PathBuf},
+        process::Command,
+        sync::{Arc, Mutex, MutexGuard},
+        thread,
+        time::{Duration, Instant},
     };
+
+    use sha2::{Digest, Sha256};
 
     use super::{
         CLOUDFLARE_MISSING_BIN_ERROR, CloudflareNamedConfigView, CloudflareNamedInput,
-        cloudflare_named_registered, cloudflare_quick_endpoint, hosted_endpoint,
-        validate_cloudflare_token, validate_domain, validate_ssh_host, validate_ssh_user,
+        CloudflaredStatus, RECONNECTING_ERROR_MESSAGE, TunnelStatus, cloudflare_named_registered,
+        cloudflare_quick_endpoint, cloudflared_release_asset_name, extract_github_asset_sha256,
+        find_cloudflared_binary_with, hex_encode, hosted_endpoint, validate_cloudflare_token,
+        validate_domain, validate_ssh_host, validate_ssh_user,
     };
 
     static CLOUDFLARED_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     struct ScopedCloudflaredEnv<'a> {
         _guard: MutexGuard<'a, ()>,
-        previous: Option<std::ffi::OsString>,
+        previous_bin: Option<std::ffi::OsString>,
+        previous_tgz_url: Option<std::ffi::OsString>,
     }
 
     impl<'a> ScopedCloudflaredEnv<'a> {
-        fn set(path: &std::path::Path) -> Self {
+        fn set(path: &Path) -> Self {
+            Self::set_vars(Some(path.as_os_str()), None)
+        }
+
+        fn set_tgz_url(url: &str) -> Self {
+            Self::set_vars(None, Some(std::ffi::OsStr::new(url)))
+        }
+
+        fn set_vars(bin: Option<&std::ffi::OsStr>, tgz_url: Option<&std::ffi::OsStr>) -> Self {
             let guard = CLOUDFLARED_ENV_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous = std::env::var_os("SHARE_FILE_MCP_CLOUDFLARED_BIN");
+            let previous_bin = std::env::var_os("SHARE_FILE_MCP_CLOUDFLARED_BIN");
+            let previous_tgz_url = std::env::var_os("SHARE_FILE_MCP_CLOUDFLARED_TGZ_URL");
             // SAFETY: Guarded by CLOUDFLARED_ENV_LOCK across all tests in this binary.
             unsafe {
-                std::env::set_var("SHARE_FILE_MCP_CLOUDFLARED_BIN", path);
+                match bin {
+                    Some(value) => std::env::set_var("SHARE_FILE_MCP_CLOUDFLARED_BIN", value),
+                    None => std::env::remove_var("SHARE_FILE_MCP_CLOUDFLARED_BIN"),
+                }
+                match tgz_url {
+                    Some(value) => std::env::set_var("SHARE_FILE_MCP_CLOUDFLARED_TGZ_URL", value),
+                    None => std::env::remove_var("SHARE_FILE_MCP_CLOUDFLARED_TGZ_URL"),
+                }
             }
             Self {
                 _guard: guard,
-                previous,
+                previous_bin,
+                previous_tgz_url,
             }
         }
     }
@@ -821,9 +1617,13 @@ mod tests {
         fn drop(&mut self) {
             // SAFETY: Still holding CLOUDFLARED_ENV_LOCK via `self._guard`.
             unsafe {
-                match &self.previous {
+                match &self.previous_bin {
                     Some(value) => std::env::set_var("SHARE_FILE_MCP_CLOUDFLARED_BIN", value),
                     None => std::env::remove_var("SHARE_FILE_MCP_CLOUDFLARED_BIN"),
+                }
+                match &self.previous_tgz_url {
+                    Some(value) => std::env::set_var("SHARE_FILE_MCP_CLOUDFLARED_TGZ_URL", value),
+                    None => std::env::remove_var("SHARE_FILE_MCP_CLOUDFLARED_TGZ_URL"),
                 }
             }
         }
@@ -838,6 +1638,41 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    fn build_mock_cloudflared_tgz(staging_dir: &Path, script_body: &str) -> PathBuf {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let pkg_dir = staging_dir.join("pkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        let bin_path = pkg_dir.join("cloudflared");
+        fs::write(&bin_path, script_body).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let archive_path = staging_dir.join(cloudflared_release_asset_name());
+        let tar_status = Command::new("/usr/bin/tar")
+            .arg("-czf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&pkg_dir)
+            .arg("cloudflared")
+            .status()
+            .unwrap();
+        assert!(tar_status.success(), "failed to build test cloudflared.tgz");
+        archive_path
+    }
+
+    fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        predicate()
     }
 
     #[test]
@@ -1153,6 +1988,10 @@ mod tests {
             .unwrap();
         let state = Mutex::new(super::TunnelState {
             generation: 1,
+            session_id: 1,
+            desired: None,
+            connecting: false,
+            reconnecting: false,
             child: Some(child),
             provider: Some("localhost.run".into()),
             endpoint: Some("https://first.app.lhr.life/mcp".into()),
@@ -1180,5 +2019,353 @@ mod tests {
             "https://stale.app.lhr.life/mcp".into(),
         ));
         assert!(allowed_hosts.contains("rotated.app.lhr.life"));
+    }
+
+    #[test]
+    fn install_cloudflared_extracts_tgz_verifies_sha256_and_marks_managed_binary() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_dir = unique_temp_dir("share-file-mcp-cf-install");
+        let staging_dir = root_dir.join("staging");
+        let data_dir = root_dir.join("data");
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let args_log = root_dir.join("auto-installed-args.txt");
+        let archive_path = build_mock_cloudflared_tgz(
+            &staging_dir,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'cloudflared version 2026.4.0'\n  exit 0\nfi\nprintf '%s' \"$*\" > {:?}\necho 'ERR installed binary executed' >&2\nexit 1\n",
+                args_log
+            ),
+        );
+        let archive_bytes = fs::read(&archive_path).unwrap();
+        let archive_sha256 = hex_encode(Sha256::digest(&archive_bytes).as_slice());
+        let asset_name = cloudflared_release_asset_name();
+
+        // 1. Verify GitHub release JSON digest extraction.
+        let sample_release_json = format!(
+            r#"{{
+                "tag_name": "2026.4.0",
+                "assets": [
+                    {{"name": "other-asset.tgz", "digest": "sha256:{}"}},
+                    {{"name": "{asset_name}", "digest": "sha256:{archive_sha256}"}}
+                ]
+            }}"#,
+            "0".repeat(64)
+        );
+        assert_eq!(
+            extract_github_asset_sha256(&sample_release_json, asset_name).as_deref(),
+            Some(archive_sha256.as_str())
+        );
+
+        // 2. Verify discovery reports not-installed when isolated, and system binary as unmanaged.
+        assert_eq!(
+            find_cloudflared_binary_with(&data_dir, None, &[], false),
+            CloudflaredStatus {
+                installed: false,
+                path: None,
+                managed: false,
+            }
+        );
+
+        let archive_url = format!("file://{}", archive_path.display());
+        let _env = ScopedCloudflaredEnv::set_tgz_url(&archive_url);
+        let manager = crate::tunnel::TunnelManager::new(
+            data_dir.clone(),
+            45123,
+            crate::mcp::RemoteHostAllowlist::default(),
+        );
+
+        // 3. Mismatched SHA-256 must abort cleanly with Chinese error and leave no installed binary.
+        let bad_sha_err = manager
+            .install_cloudflared_from_url(&archive_url, asset_name, Some(&"f".repeat(64)))
+            .unwrap_err();
+        assert!(bad_sha_err.contains("SHA-256"));
+        assert!(!data_dir.join("bin").join("cloudflared").exists());
+
+        // 4. Valid SHA-256 + `install_cloudflared()` extracts to `<data_dir>/bin/cloudflared` with 0o755.
+        let installed = manager.install_cloudflared().unwrap();
+        let expected_bin = data_dir.join("bin").join("cloudflared");
+        assert_eq!(
+            installed,
+            CloudflaredStatus {
+                installed: true,
+                path: Some(expected_bin.to_string_lossy().into_owned()),
+                managed: true,
+            }
+        );
+        assert_eq!(manager.cloudflared_status(), installed);
+        assert!(expected_bin.is_file());
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&expected_bin).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // Ensure temporary extraction directory under `<data_dir>/bin` was cleaned up.
+        let remaining_entries: Vec<_> = fs::read_dir(data_dir.join("bin"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            remaining_entries,
+            vec![std::ffi::OsString::from("cloudflared")]
+        );
+
+        // 5. Seamless on-demand auto-install when `start_cloudflare_quick` is invoked on fresh data_dir
+        //    (when no system cloudflared is present).
+        let fresh_data_dir = root_dir.join("fresh-data");
+        fs::create_dir_all(&fresh_data_dir).unwrap();
+        let fresh_manager = crate::tunnel::TunnelManager::new(
+            fresh_data_dir.clone(),
+            45124,
+            crate::mcp::RemoteHostAllowlist::default(),
+        );
+        if !fresh_manager.cloudflared_status().installed {
+            let err = fresh_manager.start_cloudflare_quick().unwrap_err();
+            assert!(err.contains("ERR installed binary executed"));
+            assert!(fresh_data_dir.join("bin").join("cloudflared").is_file());
+            assert!(fresh_manager.cloudflared_status().managed);
+            assert_eq!(
+                fs::read_to_string(&args_log).unwrap(),
+                "tunnel --no-autoupdate --url http://127.0.0.1:45124"
+            );
+        }
+
+        fs::remove_dir_all(root_dir).unwrap();
+    }
+
+    #[test]
+    fn unexpected_tunnel_exit_triggers_auto_reconnect_listener_events_and_stop_cancels_immediately()
+    {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = unique_temp_dir("share-file-mcp-cf-reconnect");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let counter_file = data_dir.join("run-count.txt");
+        let mock_script = data_dir.join("mock-cloudflared-reconnect.sh");
+        // Run 1: prints quick endpoint, stays alive briefly (80ms), then drops unexpectedly!
+        // Run 2: simulates transient network failure during first auto-reconnect attempt.
+        // Run 3: reconnects with a new quick tunnel domain, stays alive briefly (100ms), then drops again!
+        // Run 4+: fails while we verify `stop()` cancels `reconnecting` instantaneously.
+        fs::write(
+            &mock_script,
+            format!(
+                "#!/bin/sh\ncount=0\nif [ -f {0:?} ]; then count=$(cat {0:?}); fi\ncount=$((count + 1))\nprintf '%s' \"$count\" > {0:?}\nif [ \"$count\" -eq 1 ]; then\n  echo 'INF | https://initial-session.trycloudflare.com |' >&2\n  sleep 0.08\n  exit 1\nelif [ \"$count\" -eq 2 ]; then\n  echo 'ERR network unreachable' >&2\n  exit 1\nelif [ \"$count\" -eq 3 ]; then\n  echo 'INF | https://recovered-session.trycloudflare.com |' >&2\n  sleep 0.12\n  exit 1\nelse\n  echo 'ERR still offline' >&2\n  exit 1\nfi\n",
+                counter_file
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&mock_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _env = ScopedCloudflaredEnv::set(&mock_script);
+        let allowed_hosts = crate::mcp::RemoteHostAllowlist::default();
+        let manager =
+            crate::tunnel::TunnelManager::new(data_dir.clone(), 46123, allowed_hosts.clone());
+        manager.set_test_reconnect_backoff(vec![
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+            Duration::from_secs(5),
+        ]);
+        manager.set_test_verifier(|_endpoint| Ok(()));
+
+        let events: Arc<Mutex<Vec<TunnelStatus>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        manager.set_status_listener(move |status| {
+            events_sink.lock().unwrap().push(status);
+        });
+
+        // 1. Initial connection succeeds and notifies listener.
+        let initial = manager.start_cloudflare_quick().unwrap();
+        assert_eq!(
+            initial,
+            TunnelStatus {
+                connected: true,
+                reconnecting: false,
+                provider: Some("Cloudflare 临时隧道".into()),
+                endpoint: Some("https://initial-session.trycloudflare.com/mcp".into()),
+                error: None,
+            }
+        );
+        assert!(allowed_hosts.contains("initial-session.trycloudflare.com"));
+
+        // 2. Process #1 exits unexpectedly -> Attempt #1 fails -> Attempt #2 reconnects cleanly!
+        let recovered = wait_until(Duration::from_secs(2), || {
+            let current = manager.status();
+            current.connected
+                && !current.reconnecting
+                && current.endpoint.as_deref()
+                    == Some("https://recovered-session.trycloudflare.com/mcp")
+        });
+        assert!(
+            recovered,
+            "expected tunnel to auto-reconnect to recovered-session"
+        );
+        assert!(allowed_hosts.contains("recovered-session.trycloudflare.com"));
+
+        // 3. Process #3 exits and enters the 5-second backoff slot (`reconnecting == true`).
+        let entered_reconnecting = wait_until(Duration::from_secs(2), || {
+            let current = manager.status();
+            !current.connected && current.reconnecting
+        });
+        assert!(
+            entered_reconnecting,
+            "expected tunnel to enter reconnecting state after second drop"
+        );
+
+        // 4. Calling `stop()` during the 5-second backoff must cancel `reconnecting` instantaneously!
+        let stop_started = Instant::now();
+        let stopped = manager.stop();
+        assert!(
+            stop_started.elapsed() < Duration::from_millis(250),
+            "stop() took too long to cancel reconnecting"
+        );
+        assert_eq!(
+            stopped,
+            TunnelStatus {
+                connected: false,
+                reconnecting: false,
+                provider: None,
+                endpoint: None,
+                error: None,
+            }
+        );
+        assert!(!allowed_hosts.contains("recovered-session.trycloudflare.com"));
+
+        // Give background thread a brief slice to exit its 50ms sleep check and ensure no further
+        // reconnect events fire after `stop()`.
+        thread::sleep(Duration::from_millis(90));
+        assert_eq!(manager.status(), stopped);
+
+        let recorded = events.lock().unwrap().clone();
+        // Verify full lifecycle captured by listener:
+        // initial connect -> drop (`reconnecting: true`) -> retry failure (`reconnecting: true`)
+        // -> recovered connect -> second drop (`reconnecting: true`) -> stopped (`connected: false, reconnecting: false`).
+        assert!(recorded.iter().any(|s| {
+            s.connected
+                && !s.reconnecting
+                && s.endpoint.as_deref() == Some("https://initial-session.trycloudflare.com/mcp")
+        }));
+        assert!(recorded.iter().any(|s| {
+            !s.connected && s.reconnecting && s.error.as_deref() == Some(RECONNECTING_ERROR_MESSAGE)
+        }));
+        assert!(recorded.iter().any(|s| {
+            !s.connected
+                && s.reconnecting
+                && s.error
+                    .as_deref()
+                    .is_some_and(|err| err.starts_with("自动重连失败（即将重试）："))
+        }));
+        assert!(recorded.iter().any(|s| {
+            s.connected
+                && !s.reconnecting
+                && s.endpoint.as_deref() == Some("https://recovered-session.trycloudflare.com/mcp")
+        }));
+        assert_eq!(recorded.last(), Some(&stopped));
+
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn starting_new_tunnel_while_reconnecting_cancels_pending_reconnect_and_switches_provider() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = unique_temp_dir("share-file-mcp-cf-switch-while-reconnecting");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Priority verification: explicit env > managed (`data_dir/bin/cloudflared`) > system candidate.
+        let system_bin = data_dir.join("system-cloudflared");
+        let explicit_bin = data_dir.join("explicit-cloudflared");
+        let managed_bin = data_dir.join("bin").join("cloudflared");
+        fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+        for path in [&system_bin, &explicit_bin, &managed_bin] {
+            fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            find_cloudflared_binary_with(
+                &data_dir,
+                Some(explicit_bin.clone()),
+                std::slice::from_ref(&system_bin),
+                false,
+            ),
+            CloudflaredStatus {
+                installed: true,
+                path: Some(explicit_bin.to_string_lossy().into_owned()),
+                managed: false,
+            }
+        );
+        assert_eq!(
+            find_cloudflared_binary_with(&data_dir, None, std::slice::from_ref(&system_bin), false),
+            CloudflaredStatus {
+                installed: true,
+                path: Some(managed_bin.to_string_lossy().into_owned()),
+                managed: true,
+            }
+        );
+        fs::remove_file(&managed_bin).unwrap();
+        assert_eq!(
+            find_cloudflared_binary_with(&data_dir, None, std::slice::from_ref(&system_bin), false),
+            CloudflaredStatus {
+                installed: true,
+                path: Some(system_bin.to_string_lossy().into_owned()),
+                managed: false,
+            }
+        );
+
+        let mock_script = data_dir.join("mock-cloudflared-switch.sh");
+        // Quick mode exits after 60ms to enter `reconnecting: true`; named mode stays connected.
+        fs::write(
+            &mock_script,
+            "#!/bin/sh\nif [ \"$3\" = \"--url\" ]; then\n  echo 'INF | https://temp-drop.trycloudflare.com |' >&2\n  sleep 0.06\n  exit 1\nelse\n  echo 'INF Registered tunnel connection connIndex=0' >&2\n  sleep 5\nfi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&mock_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _env = ScopedCloudflaredEnv::set(&mock_script);
+        let allowed_hosts = crate::mcp::RemoteHostAllowlist::default();
+        let manager =
+            crate::tunnel::TunnelManager::new(data_dir.clone(), 46124, allowed_hosts.clone());
+        manager.set_test_reconnect_backoff(vec![Duration::from_secs(5)]);
+        manager.set_test_verifier(|_endpoint| Ok(()));
+
+        let quick = manager.start_cloudflare_quick().unwrap();
+        assert!(quick.connected);
+
+        // Wait until quick tunnel drops and enters 5s reconnect backoff.
+        assert!(wait_until(Duration::from_secs(2), || {
+            let status = manager.status();
+            !status.connected && status.reconnecting
+        }));
+
+        // Starting a named tunnel while `reconnecting == true` must succeed cleanly and cancel old reconnect.
+        let named = manager
+            .start_cloudflare_named(CloudflareNamedInput {
+                domain: "files.example.com".into(),
+                token: "eyJhIjoiMTIzNDU2Nzg5MCIsInQiOiJhYmNkZWZnaCIsInMiOiJzZWNyZXQifQ==".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            named,
+            TunnelStatus {
+                connected: true,
+                reconnecting: false,
+                provider: Some("Cloudflare 固定域名".into()),
+                endpoint: Some("https://files.example.com/mcp".into()),
+                error: None,
+            }
+        );
+        assert!(allowed_hosts.contains("files.example.com"));
+
+        manager.stop();
+        fs::remove_dir_all(data_dir).unwrap();
     }
 }
