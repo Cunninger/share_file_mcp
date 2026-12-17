@@ -28,6 +28,8 @@ const ACCESS_TOKEN_LIFETIME: u64 = 3600;
 const REFRESH_TOKEN_LIFETIME: u64 = 10 * 365 * 24 * 60 * 60;
 const AUTHORIZATION_CODE_LIFETIME: u64 = 300;
 const OAUTH_DATABASE: &str = "oauth.json";
+const SETTINGS_FILE: &str = "settings.json";
+const CONSENT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'";
 
 #[derive(Clone)]
 pub struct OAuthManager {
@@ -285,9 +287,7 @@ impl OAuthManager {
         });
 
         let persistent_removed = removed_client.is_some() || !removed_refresh.is_empty();
-        if persistent_removed
-            && let Err(err) = self.persist(&data)
-        {
+        if persistent_removed && let Err(err) = self.persist(&data) {
             if let Some(client) = removed_client {
                 data.clients.insert(client_id.to_owned(), client);
             }
@@ -356,7 +356,8 @@ pub async fn metadata(headers: HeaderMap) -> Response {
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "code_challenge_methods_supported": ["S256"],
-        "scopes_supported": ["mcp"]
+        "scopes_supported": ["mcp"],
+        "authorization_response_iss_parameter_supported": true
     }))
     .into_response()
 }
@@ -386,7 +387,7 @@ pub async fn register(
         || request
             .redirect_uris
             .iter()
-            .any(|redirect| !is_google_redirect(redirect))
+            .any(|redirect| !is_supported_oauth_redirect(redirect))
         || request
             .response_types
             .as_ref()
@@ -490,17 +491,19 @@ pub async fn authorize_get(
             "Host header is required",
         );
     };
-    let resource = request.resource.as_deref();
+    let Ok(scope) = normalize_authorize_scope(request.scope.as_deref()) else {
+        return oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "OAuth scope is not supported",
+        );
+    };
     if request.response_type != "code"
         || request.code_challenge_method != "S256"
         || !valid_pkce_challenge(&request.code_challenge)
         || request.state.is_empty()
         || request.state.len() > 1024
-        || request
-            .scope
-            .as_deref()
-            .is_some_and(|scope| scope.split_whitespace().any(|value| value != "mcp"))
-        || resource.is_some_and(|value| value != format!("{issuer}/mcp"))
+        || !valid_resource_indicator(request.resource.as_deref(), &issuer)
     {
         return oauth_error_response(
             StatusCode::BAD_REQUEST,
@@ -508,10 +511,17 @@ pub async fn authorize_get(
             "OAuth request must use response_type=code and PKCE S256",
         );
     }
-    let scope = request
-        .scope
-        .filter(|scope| !scope.is_empty())
-        .unwrap_or_else(|| "mcp".into());
+    let callback_host = Url::parse(&request.redirect_uri)
+        .ok()
+        .and_then(|uri| uri.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "未知来源".into());
+    let folder_settings = load_consent_folder_settings(manager.data_dir());
+    let consent_context = ConsentPageContext {
+        client_name: &client_name,
+        callback_host: &callback_host,
+        folder_names: &folder_settings.folder_basenames(),
+        read_only: folder_settings.read_only,
+    };
     let consent_id = random_token();
     manager.data.lock().unwrap().pending_consents.insert(
         consent_id.clone(),
@@ -527,14 +537,16 @@ pub async fn authorize_get(
         [
             (axum::http::header::CACHE_CONTROL, "no-store"),
             (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+            (axum::http::header::CONTENT_SECURITY_POLICY, CONSENT_CSP),
         ],
-        Html(consent_page(&client_name, &consent_id)),
+        Html(consent_page(&consent_context, &consent_id)),
     )
         .into_response()
 }
 
 pub async fn authorize_post(
     State(manager): State<OAuthManager>,
+    headers: HeaderMap,
     Form(form): Form<ConsentForm>,
 ) -> Response {
     let Some(request) = manager
@@ -560,11 +572,17 @@ pub async fn authorize_post(
             );
         }
     };
+    let current_issuer = issuer(&headers).ok();
     if form.decision != "approve" {
-        callback
-            .query_pairs_mut()
-            .append_pair("error", "access_denied")
-            .append_pair("state", &request.state);
+        {
+            let mut pairs = callback.query_pairs_mut();
+            pairs
+                .append_pair("error", "access_denied")
+                .append_pair("state", &request.state);
+            if let Some(iss) = current_issuer.as_deref() {
+                pairs.append_pair("iss", iss);
+            }
+        }
         return Redirect::to(callback.as_str()).into_response();
     }
     let code = random_token();
@@ -575,10 +593,15 @@ pub async fn authorize_post(
             expires_at: now() + AUTHORIZATION_CODE_LIFETIME,
         },
     );
-    callback
-        .query_pairs_mut()
-        .append_pair("code", &code)
-        .append_pair("state", &request.state);
+    {
+        let mut pairs = callback.query_pairs_mut();
+        pairs
+            .append_pair("code", &code)
+            .append_pair("state", &request.state);
+        if let Some(iss) = current_issuer.as_deref() {
+            pairs.append_pair("iss", iss);
+        }
+    }
     Redirect::to(callback.as_str()).into_response()
 }
 
@@ -861,24 +884,80 @@ fn client_authenticated(client: &RegisteredClient, credentials: &ClientCredentia
     }
 }
 
-fn is_google_redirect(value: &str) -> bool {
+fn normalize_authorize_scope(raw_scope: Option<&str>) -> Result<String, ()> {
+    let Some(raw) = raw_scope.map(str::trim).filter(|scope| !scope.is_empty()) else {
+        return Ok("mcp".into());
+    };
+    let mut has_mcp = false;
+    let mut tokens = Vec::new();
+    for token in raw.split_whitespace() {
+        match token {
+            "mcp" => {
+                has_mcp = true;
+                if !tokens.contains(&"mcp") {
+                    tokens.push("mcp");
+                }
+            }
+            "offline_access" => {
+                if !tokens.contains(&"offline_access") {
+                    tokens.push("offline_access");
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    if !has_mcp {
+        return Err(());
+    }
+    Ok(tokens.join(" "))
+}
+
+fn valid_resource_indicator(resource: Option<&str>, issuer: &str) -> bool {
+    let Some(value) = resource else {
+        return true;
+    };
+    let normalized = value.trim_end_matches('/');
+    let expected_issuer = issuer.trim_end_matches('/');
+    let expected_mcp = format!("{expected_issuer}/mcp");
+    normalized == expected_mcp || normalized == expected_issuer
+}
+
+fn is_supported_oauth_redirect(value: &str) -> bool {
     let Ok(uri) = Url::parse(value) else {
         return false;
     };
+    if !uri.username().is_empty() || uri.password().is_some() || uri.fragment().is_some() {
+        return false;
+    }
     let host = uri.host_str().unwrap_or_default();
-    uri.scheme() == "https"
-        && uri.username().is_empty()
-        && uri.password().is_none()
-        && uri.fragment().is_none()
-        && matches!(
-            host,
-            "oauth-redirect.googleusercontent.com"
-                | "oauth-redirect-sandbox.googleusercontent.com"
-                | "oauth-redirect-test.googleusercontent.com"
-        )
-        && ["/r/", "/a/"]
+    if matches!(uri.scheme(), "http" | "https")
+        && matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+    {
+        return true;
+    }
+    if uri.scheme() != "https" {
+        return false;
+    }
+    let path = uri.path();
+    match host {
+        "oauth-redirect.googleusercontent.com"
+        | "oauth-redirect-sandbox.googleusercontent.com"
+        | "oauth-redirect-test.googleusercontent.com" => ["/r/", "/a/"]
             .iter()
-            .any(|prefix| uri.path().starts_with(prefix) && uri.path().len() > prefix.len())
+            .any(|prefix| path.starts_with(prefix) && path.len() > prefix.len()),
+        "vertexaisearch.cloud.google.com" => path.starts_with("/oauth-redirect"),
+        "chatgpt.com" | "chat.openai.com" => {
+            path.starts_with("/connector_platform_oauth_redirect")
+                || path.starts_with("/aip/")
+                || path.starts_with("/oauth")
+        }
+        "claude.ai" => {
+            path.starts_with("/api/mcp/auth_callback")
+                || path.starts_with("/api/auth/")
+                || path.starts_with("/oauth")
+        }
+        _ => false,
+    }
 }
 
 fn valid_pkce_challenge(value: &str) -> bool {
@@ -914,11 +993,286 @@ pub(crate) fn issuer(headers: &HeaderMap) -> Result<String, ()> {
     Ok(format!("{scheme}://{authority}"))
 }
 
-fn consent_page(client_name: &str, consent_id: &str) -> String {
+#[derive(Default, Deserialize)]
+struct ConsentFolderSettings {
+    #[serde(default)]
+    authorized_directories: Vec<PathBuf>,
+    #[serde(default)]
+    read_only: bool,
+}
+
+impl ConsentFolderSettings {
+    fn folder_basenames(&self) -> Vec<String> {
+        self.authorized_directories
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            })
+            .collect()
+    }
+}
+
+struct ConsentPageContext<'a> {
+    client_name: &'a str,
+    callback_host: &'a str,
+    folder_names: &'a [String],
+    read_only: bool,
+}
+
+fn load_consent_folder_settings(data_dir: Option<&Path>) -> ConsentFolderSettings {
+    let Some(dir) = data_dir else {
+        return ConsentFolderSettings::default();
+    };
+    let Ok(contents) = fs::read(dir.join(SETTINGS_FILE)) else {
+        return ConsentFolderSettings::default();
+    };
+    serde_json::from_slice(&contents).unwrap_or_default()
+}
+
+fn consent_page(context: &ConsentPageContext<'_>, consent_id: &str) -> String {
+    let folder_icon = r#"<svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.2h7.5A2.5 2.5 0 0 1 21 9.7v7.8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-10Z"/></svg>"#;
+    let shield_icon = r#"<svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 5 6v5.6c0 4.6 3 8.8 7 9.9 4-1.1 7-5.3 7-9.9V6l-7-3Z"/></svg>"#;
+    let folders_markup = if context.folder_names.is_empty() {
+        format!(
+            "<div class=\"folder-empty\">{folder_icon}<span>当前尚未添加授权文件夹</span></div>"
+        )
+    } else {
+        let chips: String = context
+            .folder_names
+            .iter()
+            .map(|name| {
+                format!(
+                    "<span class=\"folder-chip\">{folder_icon}<span>{}</span></span>",
+                    escape_html(name)
+                )
+            })
+            .collect();
+        format!("<div class=\"folder-list\">{chips}</div>")
+    };
+    let (mode_class, mode_title, mode_detail) = if context.read_only {
+        (
+            "mode-row readonly",
+            "只读保护模式已开启",
+            "只读访问：仅允许浏览、读取和搜索",
+        )
+    } else {
+        (
+            "mode-row readwrite",
+            "当前访问权限",
+            "读写访问：允许读取、搜索、创建、修改及移入废纸篓",
+        )
+    };
     format!(
-        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>授权访问本机文件</title><style>body{{font:16px -apple-system,BlinkMacSystemFont,sans-serif;background:#f5f4f1;color:#24231f;margin:0;padding:48px 20px}}main{{max-width:520px;margin:auto;background:white;border:1px solid #e4e1da;padding:28px}}h1{{font-size:24px}}p{{line-height:1.6;color:#555}}button{{font:inherit;padding:12px 18px;border:1px solid #c99a34;background:#d9a83e;cursor:pointer}}.cancel{{background:white;border-color:#ddd;margin-left:8px}}</style><main><h1>允许访问已授权文件夹？</h1><p><strong>{}</strong> 请求通过 Share File MCP 使用你已授权文件夹中的文件。</p><p>允许读取和搜索文件、创建和修改文件，以及将文件移入废纸篓。</p><form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"consent_id\" value=\"{}\"><button name=\"decision\" value=\"approve\">允许</button><button class=\"cancel\" name=\"decision\" value=\"deny\">拒绝</button></form></main></html>",
-        escape_html(client_name),
-        escape_html(consent_id)
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>授权访问本机文件 · Share File MCP</title><style>
+:root {{
+  color-scheme: light dark;
+  --bg-canvas: #FAF9F5;
+  --bg-card: #FFFFFF;
+  --bg-subtle: rgba(44, 42, 38, 0.038);
+  --bg-control: rgba(44, 42, 38, 0.055);
+  --bg-control-hover: rgba(44, 42, 38, 0.09);
+  --ink-primary: #262523;
+  --ink-secondary: #52504B;
+  --ink-muted: #7C7972;
+  --hairline-card: rgba(44, 42, 38, 0.085);
+  --hairline-row: rgba(44, 42, 38, 0.06);
+  --shadow-sheet: 0 24px 64px rgba(18, 17, 15, 0.08), 0 4px 16px rgba(18, 17, 15, 0.04);
+  --cta-bg: #262523;
+  --cta-bg-hover: #3A3835;
+  --cta-ink: #FDFCF9;
+  --signal-green: #2E9E62;
+  --signal-amber: #C47A1E;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg-canvas: #1A1D21;
+    --bg-card: #22262B;
+    --bg-subtle: rgba(255, 255, 255, 0.045);
+    --bg-control: rgba(255, 255, 255, 0.07);
+    --bg-control-hover: rgba(255, 255, 255, 0.115);
+    --ink-primary: #ECEAE4;
+    --ink-secondary: #B4B1A8;
+    --ink-muted: #85837C;
+    --hairline-card: rgba(255, 255, 255, 0.075);
+    --hairline-row: rgba(255, 255, 255, 0.055);
+    --shadow-sheet: 0 28px 72px rgba(0, 0, 0, 0.50);
+    --cta-bg: #EFECE6;
+    --cta-bg-hover: #FFFFFF;
+    --cta-ink: #1A1D21;
+    --signal-green: #38C177;
+    --signal-amber: #E6AD55;
+  }}
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  font-family: var(--font-sans);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  -webkit-font-smoothing: antialiased;
+}}
+main {{
+  width: 100%;
+  max-width: 440px;
+  background: var(--bg-card);
+  border-radius: 16px;
+  border: 0.5px solid var(--hairline-card);
+  box-shadow: var(--shadow-sheet);
+  padding: 24px;
+}}
+.eyebrow {{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  margin-bottom: 10px;
+}}
+h1 {{
+  margin: 0 0 8px;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink-primary);
+}}
+.subtitle {{
+  margin: 0 0 18px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}}
+.client-host {{
+  display: inline-block;
+  margin-top: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 0.5px solid var(--hairline-row);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}}
+.scope-card {{
+  border-radius: 12px;
+  background: var(--bg-subtle);
+  border: 0.5px solid var(--hairline-row);
+  overflow: hidden;
+  margin-bottom: 20px;
+}}
+.scope-section {{
+  padding: 13px 15px;
+}}
+.scope-section + .scope-section {{
+  border-top: 0.5px solid var(--hairline-row);
+}}
+.section-label {{
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  margin-bottom: 8px;
+}}
+.folder-list {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}}
+.folder-chip {{
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--bg-card);
+  border: 0.5px solid var(--hairline-card);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+}}
+.folder-empty {{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}}
+.mode-row {{
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}}
+.mode-row .icon {{
+  margin-top: 2px;
+  flex-shrink: 0;
+}}
+.mode-row.readonly .icon {{ color: var(--signal-green); }}
+.mode-row.readwrite .icon {{ color: var(--signal-amber); }}
+.mode-title {{
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  margin-bottom: 2px;
+}}
+.mode-detail {{
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}}
+.icon {{
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}}
+form {{
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 0;
+}}
+button {{
+  height: 34px;
+  padding: 0 16px;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms cubic-bezier(0.2, 0, 0, 1);
+}}
+.btn-secondary {{
+  background: var(--bg-control);
+  color: var(--ink-secondary);
+  border: 0.5px solid transparent;
+}}
+.btn-secondary:hover {{
+  background: var(--bg-control-hover);
+  color: var(--ink-primary);
+}}
+.btn-primary {{
+  background: var(--cta-bg);
+  color: var(--cta-ink);
+  border: none;
+}}
+.btn-primary:hover {{
+  background: var(--cta-bg-hover);
+}}
+</style></head><body><main><div class="eyebrow">{shield_icon}<span>Share File MCP</span></div><h1>允许访问已授权文件夹？</h1><p class="subtitle"><strong>{client_name}</strong> 请求连接本机文件服务。<br><span class="client-host">回调域名 · {callback_host}</span></p><div class="scope-card"><div class="scope-section"><div class="section-label">当前已授权文件夹</div>{folders_markup}</div><div class="scope-section"><div class="{mode_class}">{shield_icon}<div><div class="mode-title">{mode_title}</div><div class="mode-detail">{mode_detail}</div></div></div></div></div><form method="post" action="/oauth/authorize"><input type="hidden" name="consent_id" value="{consent_id}"><button class="btn-secondary" type="submit" name="decision" value="deny">拒绝</button><button class="btn-primary" type="submit" name="decision" value="approve">允许访问</button></form></main></body></html>"#,
+        shield_icon = shield_icon,
+        client_name = escape_html(context.client_name),
+        callback_host = escape_html(context.callback_host),
+        folders_markup = folders_markup,
+        mode_class = mode_class,
+        mode_title = mode_title,
+        mode_detail = mode_detail,
+        consent_id = escape_html(consent_id),
     )
 }
 
@@ -981,25 +1335,139 @@ fn token_error(error: &'static str, description: &'static str) -> Response {
 mod tests {
     use super::{
         AuthorizationCode, AuthorizationRequest, OAuthData, TokenForm, code_challenge,
-        exchange_code, is_google_redirect, refresh_tokens, token_hash, valid_pkce_verifier,
+        exchange_code, is_supported_oauth_redirect, normalize_authorize_scope, refresh_tokens,
+        token_hash, valid_pkce_verifier, valid_resource_indicator,
     };
     use std::collections::HashMap;
 
     #[test]
-    fn accepts_only_google_authorization_callback_urls() {
-        assert!(is_google_redirect(
+    fn accepts_supported_multi_cloud_and_loopback_oauth_callback_urls() {
+        // Google Gemini / Connected Apps / Vertex AI
+        assert!(is_supported_oauth_redirect(
             "https://oauth-redirect.googleusercontent.com/r/gemini"
         ));
-        assert!(is_google_redirect(
+        assert!(is_supported_oauth_redirect(
             "https://oauth-redirect-sandbox.googleusercontent.com/a/test"
         ));
-        assert!(!is_google_redirect("https://attacker.example/r/gemini"));
-        assert!(!is_google_redirect(
+        assert!(is_supported_oauth_redirect(
+            "https://oauth-redirect-test.googleusercontent.com/r/test-app"
+        ));
+        assert!(is_supported_oauth_redirect(
+            "https://vertexaisearch.cloud.google.com/oauth-redirect"
+        ));
+        assert!(is_supported_oauth_redirect(
+            "https://vertexaisearch.cloud.google.com/oauth-redirect/callback"
+        ));
+
+        // OpenAI ChatGPT Connectors
+        assert!(is_supported_oauth_redirect(
+            "https://chatgpt.com/connector_platform_oauth_redirect"
+        ));
+        assert!(is_supported_oauth_redirect(
+            "https://chat.openai.com/aip/g-12345/oauth/callback"
+        ));
+        assert!(is_supported_oauth_redirect(
+            "https://chatgpt.com/oauth/callback"
+        ));
+
+        // Anthropic Claude Integrations
+        assert!(is_supported_oauth_redirect(
+            "https://claude.ai/api/mcp/auth_callback"
+        ));
+        assert!(is_supported_oauth_redirect(
+            "https://claude.ai/api/auth/callback"
+        ));
+        assert!(is_supported_oauth_redirect(
+            "https://claude.ai/oauth/callback"
+        ));
+
+        // RFC 8252 Loopback (HTTP & HTTPS)
+        assert!(is_supported_oauth_redirect(
+            "http://127.0.0.1:6274/oauth/callback"
+        ));
+        assert!(is_supported_oauth_redirect("http://localhost:3000/cb"));
+        assert!(is_supported_oauth_redirect(
+            "http://[::1]:6274/oauth/callback"
+        ));
+        assert!(is_supported_oauth_redirect(
+            "https://127.0.0.1:8443/callback"
+        ));
+
+        // Rejections: untrusted hosts, subdomain spoofing, plain HTTP on cloud domains, fragments, credentials, bad paths
+        assert!(!is_supported_oauth_redirect(
+            "https://attacker.example/r/gemini"
+        ));
+        assert!(!is_supported_oauth_redirect(
             "https://oauth-redirect.googleusercontent.com.attacker.example/r/gemini"
         ));
-        assert!(!is_google_redirect(
+        assert!(!is_supported_oauth_redirect(
+            "https://chatgpt.com.attacker.example/connector_platform_oauth_redirect"
+        ));
+        assert!(!is_supported_oauth_redirect(
+            "https://claude.ai.attacker.example/api/mcp/auth_callback"
+        ));
+        assert!(!is_supported_oauth_redirect(
+            "http://chatgpt.com/connector_platform_oauth_redirect"
+        ));
+        assert!(!is_supported_oauth_redirect(
+            "http://claude.ai/api/mcp/auth_callback"
+        ));
+        assert!(!is_supported_oauth_redirect(
             "https://oauth-redirect.googleusercontent.com/callback"
         ));
+        assert!(!is_supported_oauth_redirect("https://chatgpt.com/settings"));
+        assert!(!is_supported_oauth_redirect("https://claude.ai/chats"));
+        assert!(!is_supported_oauth_redirect(
+            "https://chatgpt.com/connector_platform_oauth_redirect#frag"
+        ));
+        assert!(!is_supported_oauth_redirect(
+            "https://user:pass@claude.ai/api/mcp/auth_callback"
+        ));
+        assert!(!is_supported_oauth_redirect(
+            "custom://127.0.0.1:6274/callback"
+        ));
+    }
+
+    #[test]
+    fn normalizes_scopes_and_resource_indicators() {
+        assert_eq!(normalize_authorize_scope(None).unwrap(), "mcp");
+        assert_eq!(normalize_authorize_scope(Some("")).unwrap(), "mcp");
+        assert_eq!(normalize_authorize_scope(Some("   ")).unwrap(), "mcp");
+        assert_eq!(normalize_authorize_scope(Some("mcp")).unwrap(), "mcp");
+        assert_eq!(
+            normalize_authorize_scope(Some("mcp offline_access")).unwrap(),
+            "mcp offline_access"
+        );
+        assert_eq!(
+            normalize_authorize_scope(Some("offline_access mcp")).unwrap(),
+            "offline_access mcp"
+        );
+        assert!(normalize_authorize_scope(Some("offline_access")).is_err());
+        assert!(normalize_authorize_scope(Some("mcp admin")).is_err());
+
+        let issuer = "https://demo.trycloudflare.com";
+        assert!(valid_resource_indicator(None, issuer));
+        assert!(valid_resource_indicator(
+            Some("https://demo.trycloudflare.com/mcp"),
+            issuer
+        ));
+        assert!(valid_resource_indicator(
+            Some("https://demo.trycloudflare.com/mcp/"),
+            issuer
+        ));
+        assert!(valid_resource_indicator(
+            Some("https://demo.trycloudflare.com"),
+            issuer
+        ));
+        assert!(valid_resource_indicator(
+            Some("https://demo.trycloudflare.com/"),
+            issuer
+        ));
+        assert!(!valid_resource_indicator(
+            Some("https://evil.example/mcp"),
+            issuer
+        ));
+        assert!(!valid_resource_indicator(Some(""), issuer));
     }
 
     #[test]
@@ -1079,9 +1547,7 @@ mod tests {
         let public_response = super::register(
             State(manager.clone()),
             Json(super::RegistrationRequest {
-                redirect_uris: vec![
-                    "https://oauth-redirect.googleusercontent.com/r/gemini".into(),
-                ],
+                redirect_uris: vec!["https://oauth-redirect.googleusercontent.com/r/gemini".into()],
                 client_name: Some("Public Gemini".into()),
                 grant_types: None,
                 response_types: None,
@@ -1103,9 +1569,7 @@ mod tests {
         let default_response = super::register(
             State(manager),
             Json(super::RegistrationRequest {
-                redirect_uris: vec![
-                    "https://oauth-redirect.googleusercontent.com/r/gemini".into(),
-                ],
+                redirect_uris: vec!["https://oauth-redirect.googleusercontent.com/r/gemini".into()],
                 client_name: None,
                 grant_types: None,
                 response_types: None,
@@ -1149,9 +1613,7 @@ mod tests {
         assert!(
             super::extract_client_credentials(&headers, Some("client:id"), Some("dup")).is_err()
         );
-        assert!(
-            super::extract_client_credentials(&headers, Some("other"), None).is_err()
-        );
+        assert!(super::extract_client_credentials(&headers, Some("other"), None).is_err());
     }
 
     fn sample_registered_client(name: &str) -> super::RegisteredClient {
@@ -1251,7 +1713,10 @@ mod tests {
         }
 
         let summaries = manager.list_clients();
-        let ids: Vec<&str> = summaries.iter().map(|item| item.client_id.as_str()).collect();
+        let ids: Vec<&str> = summaries
+            .iter()
+            .map(|item| item.client_id.as_str())
+            .collect();
         assert_eq!(
             ids,
             vec!["c-two", "c-one", "c-zero-a1", "c-zero-a2", "c-zero-b"]
@@ -1307,8 +1772,8 @@ mod tests {
                     AuthorizationCode {
                         request: AuthorizationRequest {
                             client_id: client_id.into(),
-                            redirect_uri:
-                                "https://oauth-redirect.googleusercontent.com/r/gemini".into(),
+                            redirect_uri: "https://oauth-redirect.googleusercontent.com/r/gemini"
+                                .into(),
                             code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
                             state: "state".into(),
                             scope: "mcp".into(),
@@ -1388,8 +1853,8 @@ mod tests {
                     AuthorizationCode {
                         request: AuthorizationRequest {
                             client_id: client_id.into(),
-                            redirect_uri:
-                                "https://oauth-redirect.googleusercontent.com/r/gemini".into(),
+                            redirect_uri: "https://oauth-redirect.googleusercontent.com/r/gemini"
+                                .into(),
                             code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
                             state: "state".into(),
                             scope: "mcp".into(),

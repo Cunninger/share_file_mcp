@@ -906,6 +906,10 @@ pub fn start_with_oauth(
             get(crate::oauth::metadata),
         )
         .route(
+            "/.well-known/openid-configuration",
+            get(crate::oauth::metadata),
+        )
+        .route(
             "/.well-known/oauth-protected-resource",
             get(crate::oauth::protected_resource_metadata),
         )
@@ -982,10 +986,12 @@ async fn authenticate(
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    let is_authorized = supplied_key.is_some_and(|key| {
-        bool::from(key.as_bytes().ct_eq(expected_key.as_bytes()))
+    let bearer_authorized = supplied_key.is_some_and(|key| {
+        (!expected_key.is_empty() && bool::from(key.as_bytes().ct_eq(expected_key.as_bytes())))
             || oauth.validate_access_token(key)
     });
+    let is_authorized =
+        bearer_authorized || query_secret_key_authorized(request.uri().query(), &expected_key);
 
     if is_authorized {
         return next.run(request).await;
@@ -1007,6 +1013,47 @@ async fn authenticate(
         "OAuth authorization required",
     )
         .into_response()
+}
+
+fn query_secret_key_authorized(query: Option<&str>, expected_key: &str) -> bool {
+    if expected_key.is_empty() {
+        return false;
+    }
+    let Some(query) = query else {
+        return false;
+    };
+    query.split('&').any(|segment| {
+        let Some((key, raw_value)) = segment.split_once('=') else {
+            return false;
+        };
+        if !matches!(key, "secret-key" | "secret_key") {
+            return false;
+        }
+        percent_decode_query_value(raw_value)
+            .filter(|decoded| !decoded.is_empty())
+            .is_some_and(|decoded| bool::from(decoded.as_bytes().ct_eq(expected_key.as_bytes())))
+    })
+}
+
+fn percent_decode_query_value(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut index = 0;
+    let mut decoded = Vec::with_capacity(bytes.len());
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+            let value = u8::from_str_radix(hex, 16).ok()?;
+            decoded.push(value);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 const REQUEST_LOG_FILE: &str = "requests.log";
@@ -1041,7 +1088,8 @@ impl RequestLogger {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
-        let sanitized_path: String = path
+        let path_only = path.split('?').next().unwrap_or(path);
+        let sanitized_path: String = path_only
             .chars()
             .filter(|character| !character.is_control())
             .collect();
