@@ -24,7 +24,7 @@ cap-std = "=4.0.3"
 keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"] }
 rand = "0.9"
 subtle = "2.6"
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-clipboard-manager = "=2.2.0"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }

@@ -285,16 +285,16 @@ impl OAuthManager {
         });
 
         let persistent_removed = removed_client.is_some() || !removed_refresh.is_empty();
-        if persistent_removed {
-            if let Err(err) = self.persist(&data) {
-                if let Some(client) = removed_client {
-                    data.clients.insert(client_id.to_owned(), client);
-                }
-                for (hash, grant) in removed_refresh {
-                    data.refresh_tokens.insert(hash, grant);
-                }
-                return Err(err.error_description.to_string());
+        if persistent_removed
+            && let Err(err) = self.persist(&data)
+        {
+            if let Some(client) = removed_client {
+                data.clients.insert(client_id.to_owned(), client);
             }
+            for (hash, grant) in removed_refresh {
+                data.refresh_tokens.insert(hash, grant);
+            }
+            return Err(err.error_description.to_string());
         }
 
         let access_before = data.access_tokens.len();
