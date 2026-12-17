@@ -34,6 +34,26 @@
             <span aria-hidden="true">＋</span> 添加文件夹
           </button>
         </div>
+        <div class="readonly-bar">
+          <div class="readonly-copy">
+            <div class="readonly-title-row">
+              <span class="readonly-title" id="readonly-label">只读保护模式</span>
+              <span class="readonly-pill" id="readonly-pill" data-active="false">关闭</span>
+            </div>
+            <p class="readonly-desc" id="readonly-desc">开启后仅允许 AI 列出、读取和搜索文件，禁止创建、修改或移入废纸篓。</p>
+          </div>
+          <button
+            class="switch-button"
+            id="readonly-toggle"
+            type="button"
+            role="switch"
+            aria-checked="false"
+            aria-labelledby="readonly-label"
+            aria-describedby="readonly-desc"
+          >
+            <span class="switch-thumb" aria-hidden="true"></span>
+          </button>
+        </div>
         <ul class="folder-list" id="folder-list" aria-live="polite">
           <li class="empty-state">正在读取授权列表…</li>
         </ul>
@@ -84,6 +104,24 @@
             <button class="primary-button" id="start-hosted-tunnel" type="button">连接</button>
           </div>
 
+          <div class="hosted-connection">
+            <div>
+              <h3>Cloudflare 临时隧道</h3>
+              <p>通过本机 cloudflared 建立免费 HTTPS 隧道（trycloudflare.com），无需账号，重连后地址会变化。</p>
+            </div>
+            <button class="primary-button" id="start-cf-quick-tunnel" type="button">连接</button>
+          </div>
+
+          <details class="self-hosted" id="cf-named-details">
+            <summary>使用 Cloudflare 固定域名 (Tunnel Token)</summary>
+            <p class="form-note">在 Cloudflare Zero Trust 中创建 Tunnel 并配置公共主机名指向本机服务后，填入绑定的域名与 Tunnel Token。</p>
+            <form id="cf-named-form">
+              <label>HTTPS 域名<input id="cf-domain" name="cf-domain" autocomplete="url" placeholder="files.example.com" required /></label>
+              <label>Tunnel Token<input id="cf-token" name="cf-token" type="password" autocomplete="off" placeholder="粘贴 Cloudflare Zero Trust Tunnel Token" required /></label>
+              <button class="primary-button" id="start-cf-named-tunnel" type="submit">连接 Cloudflare 固定域名</button>
+            </form>
+          </details>
+
           <details class="self-hosted">
             <summary>使用自己的服务器和域名</summary>
             <p class="form-note">域名的 DNS 需指向服务器，服务器需开放 SSH、HTTP 和 HTTPS 端口，并允许 SSH 远程转发。Mac 使用系统 SSH 密钥或 SSH Agent 登录。</p>
@@ -113,9 +151,36 @@
         </div>
       </section>
 
+      <section class="panel governance-panel" aria-labelledby="governance-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="governance-title">OAuth 已授权客户端</h2>
+            <p>通过浏览器批准连接的云端 AI 客户端</p>
+          </div>
+          <button class="icon-button rotate-button" id="revoke-all-oauth" type="button" disabled>全部撤销</button>
+        </div>
+        <ul class="oauth-client-list" id="oauth-client-list" aria-live="polite">
+          <li class="empty-state compact-empty">暂无已授权的 OAuth 客户端</li>
+        </ul>
+
+        <div class="panel-heading audit-heading">
+          <div>
+            <h2 id="audit-title">最近访问记录</h2>
+            <p>MCP 与 OAuth 接口请求审计（不含敏感令牌）</p>
+          </div>
+          <div class="heading-actions">
+            <button class="icon-button rotate-button" id="refresh-logs" type="button">刷新</button>
+            <button class="icon-button rotate-button" id="clear-logs" type="button">清空</button>
+          </div>
+        </div>
+        <ul class="request-log-list" id="request-log-list" aria-labelledby="audit-title">
+          <li class="empty-state compact-empty">暂无请求记录</li>
+        </ul>
+      </section>
+
       <footer class="app-footer">
         <span id="message" role="status">正在连接本机服务…</span>
-        <span>权限保存在此 Mac 上</span>
+        <span>关闭窗口后将在菜单栏后台继续运行 · 权限保存在此 Mac 上</span>
       </footer>
     </main>
   </body>

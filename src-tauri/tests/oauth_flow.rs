@@ -19,7 +19,7 @@ use rmcp::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use share_file_mcp_lib::{
-    access_key::AccessKeyManager,
+    access_key::{AccessKeyManager, AccessKeyState},
     folders::AuthorizedDirectories,
     mcp::{self, RemoteHostAllowlist},
     oauth::OAuthManager,
@@ -585,5 +585,219 @@ async fn hosted_tunnel_supports_gemini_oauth_discovery_dcr_pkce_mcp_refresh_and_
     server.shutdown();
     fs::remove_dir_all(test_root).unwrap();
     result.unwrap();
+}
+
+#[tokio::test]
+async fn oauth_client_listing_and_one_click_revocation_invalidate_mcp_bearer_and_refresh() {
+    let test_root = std::env::temp_dir().join(format!(
+        "share-file-mcp-oauth-admin-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let shared_folder = test_root.join("shared");
+    let data_dir = test_root.join("data");
+    fs::create_dir_all(&shared_folder).unwrap();
+    fs::write(shared_folder.join("hello.txt"), "governance test").unwrap();
+
+    let authorized_directories =
+        AuthorizedDirectories::load(test_root.join("settings.json")).unwrap();
+    authorized_directories.add(&shared_folder).unwrap();
+
+    let access_key = AccessKeyState::new("local-test-access-key".into());
+    let allowed_hosts = RemoteHostAllowlist::default();
+    let oauth = OAuthManager::load(&data_dir).unwrap();
+    let server = mcp::start_with_oauth(
+        access_key,
+        authorized_directories,
+        allowed_hosts,
+        oauth.clone(),
+    )
+    .unwrap();
+    let base = format!("http://127.0.0.1:{}", server.local_port());
+    let mcp_url = format!("{base}/mcp");
+    let redirect_uri =
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-governance";
+
+    // Register an idle client (0 active sessions) and an active client that completes PKCE.
+    let (idle_headers, idle_body) = curl(&[
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-d",
+        &serde_json::json!({
+            "redirect_uris": [redirect_uri],
+            "client_name": "Idle Client",
+            "token_endpoint_auth_method": "none"
+        })
+        .to_string(),
+        &format!("{base}/oauth/register"),
+    ]);
+    assert!(idle_headers.starts_with("HTTP/1.1 201"));
+    let idle_reg: Value = serde_json::from_str(&idle_body).unwrap();
+    let idle_client_id = idle_reg["client_id"].as_str().unwrap().to_owned();
+
+    let (reg_headers, reg_body) = curl(&[
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-d",
+        &serde_json::json!({
+            "redirect_uris": [redirect_uri],
+            "client_name": "Active Gemini Client"
+        })
+        .to_string(),
+        &format!("{base}/oauth/register"),
+    ]);
+    assert!(reg_headers.starts_with("HTTP/1.1 201"));
+    let reg: Value = serde_json::from_str(&reg_body).unwrap();
+    let client_id = reg["client_id"].as_str().unwrap().to_owned();
+    let client_secret = reg["client_secret"].as_str().unwrap().to_owned();
+
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let mut authorize_url = Url::parse(&format!("{base}/oauth/authorize")).unwrap();
+    authorize_url
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("state", "governance-state")
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("scope", "mcp")
+        .append_pair("resource", &mcp_url);
+    let (consent_headers, consent_html) = curl(&[authorize_url.as_str()]);
+    assert!(consent_headers.starts_with("HTTP/1.1 200"));
+    let consent_id = consent_html
+        .split("name=\"consent_id\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("consent_id hidden input must be present");
+
+    let (approve_headers, _) = curl(&[
+        "-X",
+        "POST",
+        "-d",
+        &format!("consent_id={consent_id}&decision=approve"),
+        &format!("{base}/oauth/authorize"),
+    ]);
+    assert!(approve_headers.starts_with("HTTP/1.1 303"));
+    let location = approve_headers
+        .lines()
+        .find_map(|line| {
+            line.split_once(':')
+                .filter(|(name, _)| name.eq_ignore_ascii_case("location"))
+                .map(|(_, value)| value.trim())
+        })
+        .expect("redirect Location header must be present");
+    let code = Url::parse(location)
+        .unwrap()
+        .query_pairs()
+        .find_map(|(k, v)| (k == "code").then(|| v.into_owned()))
+        .expect("authorization code must be in redirect");
+
+    let basic = BASE64_STANDARD.encode(format!("{client_id}:{client_secret}"));
+    let (tok_headers, tok_body) = curl(&[
+        "-X",
+        "POST",
+        "-H",
+        &format!("Authorization: Basic {basic}"),
+        "--data-urlencode",
+        "grant_type=authorization_code",
+        "--data-urlencode",
+        &format!("code={code}"),
+        "--data-urlencode",
+        &format!("redirect_uri={redirect_uri}"),
+        "--data-urlencode",
+        &format!("code_verifier={verifier}"),
+        &format!("{base}/oauth/token"),
+    ]);
+    assert!(tok_headers.starts_with("HTTP/1.1 200"), "{tok_headers}\n{tok_body}");
+    let tok: Value = serde_json::from_str(&tok_body).unwrap();
+    let access_token = tok["access_token"].as_str().unwrap().to_owned();
+    let refresh_token = tok["refresh_token"].as_str().unwrap().to_owned();
+
+    // Verify list_clients reports active_sessions == 1 sorted ahead of idle client.
+    let clients = oauth.list_clients();
+    assert_eq!(clients.len(), 2);
+    assert_eq!(clients[0].client_id, client_id);
+    assert_eq!(clients[0].client_name, "Active Gemini Client");
+    assert_eq!(clients[0].redirect_uris, vec![redirect_uri.to_owned()]);
+    assert_eq!(clients[0].active_sessions, 1);
+    assert!(clients[0].last_expires_at.is_some());
+    assert_eq!(clients[1].client_id, idle_client_id);
+    assert_eq!(clients[1].active_sessions, 0);
+    assert_eq!(clients[1].last_expires_at, None);
+
+    // Bearer access token works against /mcp prior to revocation.
+    let (pre_mcp_headers, _) = curl(&[
+        "-X",
+        "POST",
+        "-H",
+        &format!("Authorization: Bearer {access_token}"),
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        "Accept: application/json, text/event-stream",
+        "-d",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"Google-Gemini","version":"1.0"}}}"#,
+        &mcp_url,
+    ]);
+    assert!(pre_mcp_headers.starts_with("HTTP/1.1 200"), "{pre_mcp_headers}");
+
+    // One-click revoke_client immediately invalidates /mcp Bearer access and /oauth/token refresh.
+    assert!(oauth.revoke_client(&client_id).unwrap());
+    assert!(!oauth.revoke_client(&client_id).unwrap());
+
+    let after_revoke = oauth.list_clients();
+    assert_eq!(after_revoke.len(), 1);
+    assert_eq!(after_revoke[0].client_id, idle_client_id);
+
+    let (post_mcp_headers, _) = curl(&[
+        "-X",
+        "POST",
+        "-H",
+        &format!("Authorization: Bearer {access_token}"),
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        "Accept: application/json, text/event-stream",
+        "-d",
+        r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"Google-Gemini","version":"1.0"}}}"#,
+        &mcp_url,
+    ]);
+    assert!(
+        post_mcp_headers.starts_with("HTTP/1.1 401"),
+        "expected 401 after revoke_client, got: {post_mcp_headers}"
+    );
+
+    let (ref_headers, ref_body) = curl(&[
+        "-X",
+        "POST",
+        "-H",
+        &format!("Authorization: Basic {basic}"),
+        "--data-urlencode",
+        "grant_type=refresh_token",
+        "--data-urlencode",
+        &format!("refresh_token={refresh_token}"),
+        &format!("{base}/oauth/token"),
+    ]);
+    assert!(
+        !ref_headers.starts_with("HTTP/1.1 200"),
+        "expected refresh to fail after revoke_client, got: {ref_headers}\n{ref_body}"
+    );
+    let ref_err: Value = serde_json::from_str(&ref_body).unwrap();
+    assert_eq!(ref_err["error"], "invalid_client");
+
+    assert_eq!(oauth.revoke_all_clients().unwrap(), 1);
+    assert!(oauth.list_clients().is_empty());
+
+    server.shutdown();
+    fs::remove_dir_all(test_root).unwrap();
 }
 
