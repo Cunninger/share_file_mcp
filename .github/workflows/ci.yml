@@ -16,7 +16,7 @@ concurrency:
 jobs:
   macos-verify:
     name: Build, Clippy & Test (macOS)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
