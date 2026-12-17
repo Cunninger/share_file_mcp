@@ -850,7 +850,8 @@ function renderCloudflaredStatus(status: CloudflaredStatus) {
   } else if (status.installed) {
     cloudflaredStatusText.textContent = "已就绪 · 系统环境";
   } else {
-    cloudflaredStatusText.textContent = "未安装 · 首次连接时可自动下载（免 Homebrew）";
+    cloudflaredStatusText.textContent =
+      "未安装 · 优先通过清华 TUNA 国内镜像高速下载（自动 SHA-256 校验）";
   }
   cloudflaredStatusText.title = status.path ?? "";
 

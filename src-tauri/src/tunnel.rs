@@ -27,6 +27,27 @@ const SSH_VERIFY_ERROR: &str =
 const CLOUDFLARE_VERIFY_ERROR: &str = "Cloudflare 隧道已连接，但 HTTPS 地址尚未转发到本机 MCP。请检查网络或 Cloudflare Tunnel 域名转发配置。";
 const RECONNECTING_ERROR_MESSAGE: &str = "隧道连接中断，正在自动重连…";
 const DEFAULT_RECONNECT_BACKOFF_SECS: [u64; 5] = [2, 5, 10, 20, 30];
+const HOMEBREW_BOTTLE_MIRRORS: &[(&str, &str)] = &[
+    (
+        "清华 TUNA 镜像",
+        "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles",
+    ),
+    (
+        "北外 BFSU 镜像",
+        "https://mirrors.bfsu.edu.cn/homebrew-bottles",
+    ),
+];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HomebrewBottleSpec {
+    version: String,
+    tag: String,
+    rebuild: u64,
+    sha256: String,
+    archive_name: String,
+    download_url: String,
+    tar_member_path: String,
+}
 
 type StatusListener = Arc<dyn Fn(TunnelStatus) + Send + Sync>;
 
@@ -359,17 +380,109 @@ impl TunnelManager {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
 
-        let (download_url, expected_sha256) = match custom_url {
-            Some(url) => (url, None),
-            None => (
-                format!(
-                    "https://github.com/cloudflare/cloudflared/releases/latest/download/{asset_name}"
-                ),
-                fetch_github_release_sha256(asset_name),
-            ),
-        };
+        if let Some(url) = custom_url {
+            return self.install_cloudflared_from_url(&url, asset_name, None);
+        }
 
+        let mut mirror_errors = Vec::new();
+        for (mirror_name, mirror_base) in HOMEBREW_BOTTLE_MIRRORS {
+            match self.install_cloudflared_from_homebrew_mirror(mirror_base) {
+                Ok(status) => return Ok(status),
+                Err(error) => mirror_errors.push(format!("{mirror_name}：{error}")),
+            }
+        }
+
+        let download_url = format!(
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/{asset_name}"
+        );
+        let expected_sha256 = fetch_github_release_sha256(asset_name);
         self.install_cloudflared_from_url(&download_url, asset_name, expected_sha256.as_deref())
+            .map_err(|github_error| {
+                if mirror_errors.is_empty() {
+                    github_error
+                } else {
+                    format!(
+                        "{github_error}（国内镜像尝试失败：{}）",
+                        mirror_errors.join("；")
+                    )
+                }
+            })
+    }
+
+    fn install_cloudflared_from_homebrew_mirror(
+        &self,
+        mirror_base: &str,
+    ) -> Result<CloudflaredStatus, String> {
+        let formula_json = fetch_homebrew_formula_json(mirror_base)?;
+        let spec = resolve_homebrew_bottle_for_arch(
+            &formula_json,
+            mirror_base,
+            current_cloudflared_arch(),
+        )?;
+        self.install_cloudflared_from_homebrew_bottle(&spec)
+    }
+
+    fn install_cloudflared_from_homebrew_bottle(
+        &self,
+        spec: &HomebrewBottleSpec,
+    ) -> Result<CloudflaredStatus, String> {
+        let (_cleanup, temp_dir) = self.prepare_cloudflared_temp_dir()?;
+        let archive_path = temp_dir.join(&spec.archive_name);
+
+        let download = Command::new("/usr/bin/curl")
+            .args([
+                "--disable",
+                "--noproxy",
+                "*",
+                "-fL",
+                "-sS",
+                "--proto",
+                "=https,file",
+                "--connect-timeout",
+                "6",
+                "--max-time",
+                "45",
+                "-H",
+                "User-Agent: Share-File-MCP",
+                "-o",
+            ])
+            .arg(&archive_path)
+            .arg("--")
+            .arg(&spec.download_url)
+            .output()
+            .map_err(|error| format!("无法调用 curl 下载镜像安装包：{error}"))?;
+        if !download.status.success() {
+            let stderr = String::from_utf8_lossy(&download.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "下载国内镜像安装包失败".into()
+            } else {
+                format!("下载国内镜像安装包失败：{stderr}")
+            });
+        }
+
+        let archive_bytes = fs::read(&archive_path)
+            .map_err(|error| format!("无法读取下载的镜像安装包：{error}"))?;
+        verify_sha256_digest(&archive_bytes, &spec.sha256)?;
+
+        let extract = Command::new("/usr/bin/tar")
+            .arg("-xzf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&temp_dir)
+            .arg("--strip-components=3")
+            .arg(&spec.tar_member_path)
+            .output()
+            .map_err(|error| format!("无法解压国内镜像安装包：{error}"))?;
+        if !extract.status.success() {
+            let stderr = String::from_utf8_lossy(&extract.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "解压国内镜像安装包失败".into()
+            } else {
+                format!("解压国内镜像安装包失败：{stderr}")
+            });
+        }
+
+        self.finalize_extracted_cloudflared(&temp_dir.join("cloudflared"))
     }
 
     fn install_cloudflared_from_url(
@@ -378,33 +491,61 @@ impl TunnelManager {
         asset_name: &str,
         expected_sha256: Option<&str>,
     ) -> Result<CloudflaredStatus, String> {
-        let bin_dir = self.data_dir.join("bin");
-        fs::create_dir_all(&bin_dir).map_err(|error| format!("无法创建组件目录：{error}"))?;
-
-        let temp_dir = bin_dir.join(format!(
-            ".cloudflared-install-{}-{}",
-            std::process::id(),
-            unique_timestamp_nanos()
-        ));
-        fs::create_dir_all(&temp_dir).map_err(|error| format!("无法创建临时安装目录：{error}"))?;
-        let _cleanup = TempDirGuard(temp_dir.clone());
-
+        let (_cleanup, temp_dir) = self.prepare_cloudflared_temp_dir()?;
         let archive_path = temp_dir.join(asset_name);
-        let download = Command::new("/usr/bin/curl")
-            .args([
-                "--disable",
+
+        let run_download = |proxy: Option<&str>| -> Result<std::process::Output, String> {
+            let mut cmd = Command::new("/usr/bin/curl");
+            cmd.arg("--disable");
+            if let Some(proxy_url) = proxy {
+                cmd.args([
+                    "-x",
+                    proxy_url,
+                    "--connect-timeout",
+                    "10",
+                    "--speed-limit",
+                    "10240",
+                    "--speed-time",
+                    "15",
+                ]);
+            } else if crate::updater::should_use_system_proxy_for_url(download_url) {
+                cmd.args([
+                    "--connect-timeout",
+                    "10",
+                    "--speed-limit",
+                    "10240",
+                    "--speed-time",
+                    "15",
+                ]);
+            }
+            cmd.args([
                 "-fL",
                 "-sS",
                 "--proto",
                 "=https,file",
                 "--max-time",
                 "180",
+                "-H",
+                "User-Agent: Share-File-MCP",
                 "-o",
-            ])
-            .arg(&archive_path)
-            .arg(download_url)
-            .output()
-            .map_err(|error| format!("无法调用 curl 下载 cloudflared：{error}"))?;
+            ]);
+            cmd.arg(&archive_path).arg("--").arg(download_url);
+            cmd.output()
+                .map_err(|error| format!("无法调用 curl 下载 cloudflared：{error}"))
+        };
+
+        let download = if let Some(proxy_url) = crate::updater::system_proxy_for_url(download_url) {
+            match run_download(Some(&proxy_url)) {
+                Ok(first) if first.status.success() => first,
+                _ => {
+                    let _ = fs::remove_file(&archive_path);
+                    run_download(None)?
+                }
+            }
+        } else {
+            run_download(None)?
+        };
+
         if !download.status.success() {
             let stderr = String::from_utf8_lossy(&download.stderr).trim().to_string();
             return Err(if stderr.is_empty() {
@@ -437,8 +578,28 @@ impl TunnelManager {
             });
         }
 
-        let extracted_bin = temp_dir.join("cloudflared");
-        let metadata = fs::symlink_metadata(&extracted_bin)
+        self.finalize_extracted_cloudflared(&temp_dir.join("cloudflared"))
+    }
+
+    fn prepare_cloudflared_temp_dir(&self) -> Result<(TempDirGuard, PathBuf), String> {
+        let bin_dir = self.data_dir.join("bin");
+        fs::create_dir_all(&bin_dir).map_err(|error| format!("无法创建组件目录：{error}"))?;
+
+        let temp_dir = bin_dir.join(format!(
+            ".cloudflared-install-{}-{}",
+            std::process::id(),
+            unique_timestamp_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).map_err(|error| format!("无法创建临时安装目录：{error}"))?;
+        let cleanup = TempDirGuard(temp_dir.clone());
+        Ok((cleanup, temp_dir))
+    }
+
+    fn finalize_extracted_cloudflared(
+        &self,
+        extracted_bin: &Path,
+    ) -> Result<CloudflaredStatus, String> {
+        let metadata = fs::symlink_metadata(extracted_bin)
             .map_err(|error| format!("解压后未找到 cloudflared 可执行文件：{error}"))?;
         if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
             return Err("解压后的 cloudflared 文件类型无效".into());
@@ -447,11 +608,11 @@ impl TunnelManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&extracted_bin, fs::Permissions::from_mode(0o755))
+            fs::set_permissions(extracted_bin, fs::Permissions::from_mode(0o755))
                 .map_err(|error| format!("无法设置 cloudflared 可执行权限：{error}"))?;
         }
 
-        let version_check = Command::new(&extracted_bin)
+        let version_check = Command::new(extracted_bin)
             .arg("--version")
             .stdin(Stdio::null())
             .output()
@@ -461,7 +622,7 @@ impl TunnelManager {
         }
 
         let dest_path = managed_cloudflared_path(&self.data_dir);
-        fs::rename(&extracted_bin, &dest_path)
+        fs::rename(extracted_bin, &dest_path)
             .map_err(|error| format!("无法安装 cloudflared 组件：{error}"))?;
 
         Ok(CloudflaredStatus {
@@ -1353,6 +1514,16 @@ fn find_cloudflared_binary_with(
     }
 }
 
+fn current_cloudflared_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        std::env::consts::ARCH
+    }
+}
+
 fn cloudflared_release_asset_name() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         "cloudflared-darwin-arm64.tgz"
@@ -1361,10 +1532,193 @@ fn cloudflared_release_asset_name() -> &'static str {
     }
 }
 
-fn fetch_github_release_sha256(asset_name: &str) -> Option<String> {
+fn is_safe_homebrew_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token.starts_with('.')
+        && !token.starts_with('-')
+        && !token.contains("..")
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn fetch_homebrew_formula_json(mirror_base: &str) -> Result<String, String> {
+    let trimmed_base = mirror_base.trim().trim_end_matches('/');
+    if trimmed_base.is_empty() {
+        return Err("镜像地址为空".into());
+    }
+    let formula_url = format!("{trimmed_base}/api/formula/cloudflared.json");
     let output = Command::new("/usr/bin/curl")
         .args([
             "--disable",
+            "--noproxy",
+            "*",
+            "--proto",
+            "=https,file",
+            "-fsSL",
+            "--connect-timeout",
+            "6",
+            "--max-time",
+            "15",
+            "-H",
+            "User-Agent: Share-File-MCP",
+            "--",
+            &formula_url,
+        ])
+        .output()
+        .map_err(|error| format!("无法调用 curl 请求镜像元数据：{error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "请求镜像元数据失败".into()
+        } else {
+            format!("请求镜像元数据失败：{stderr}")
+        });
+    }
+    String::from_utf8(output.stdout).map_err(|error| format!("镜像元数据 UTF-8 无效：{error}"))
+}
+
+fn resolve_homebrew_bottle_for_arch(
+    formula_json: &str,
+    mirror_base: &str,
+    target_arch: &str,
+) -> Result<HomebrewBottleSpec, String> {
+    let trimmed_base = mirror_base.trim().trim_end_matches('/');
+    if trimmed_base.is_empty() {
+        return Err("镜像地址为空".into());
+    }
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(formula_json).map_err(|error| format!("解析镜像元数据失败：{error}"))?;
+
+    let raw_stable = parsed
+        .get("versions")
+        .and_then(|versions| versions.get("stable"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| "镜像元数据缺少 versions.stable".to_string())?;
+    if !is_safe_homebrew_token(raw_stable) {
+        return Err("镜像元数据中的版本号格式不安全".into());
+    }
+
+    let revision = parsed
+        .get("revision")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let version = if revision > 0 {
+        format!("{raw_stable}_{revision}")
+    } else {
+        raw_stable.to_string()
+    };
+
+    let bottle_stable = parsed
+        .get("bottle")
+        .and_then(|bottle| bottle.get("stable"))
+        .ok_or_else(|| "镜像元数据缺少 bottle.stable".to_string())?;
+    let rebuild = bottle_stable
+        .get("rebuild")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let files = bottle_stable
+        .get("files")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "镜像元数据缺少 bottle.stable.files".to_string())?;
+
+    let (tag, sha256) = select_homebrew_bottle_tag_and_sha256(files, target_arch)
+        .ok_or_else(|| format!("镜像中未找到适用于 {target_arch} 的有效 macOS 安装包"))?;
+
+    let archive_name = if rebuild > 0 {
+        format!("cloudflared-{version}.{tag}.bottle.{rebuild}.tar.gz")
+    } else {
+        format!("cloudflared-{version}.{tag}.bottle.tar.gz")
+    };
+    let download_url = format!("{trimmed_base}/{archive_name}");
+    let tar_member_path = format!("cloudflared/{version}/bin/cloudflared");
+
+    Ok(HomebrewBottleSpec {
+        version,
+        tag,
+        rebuild,
+        sha256,
+        archive_name,
+        download_url,
+        tar_member_path,
+    })
+}
+
+fn select_homebrew_bottle_tag_and_sha256(
+    files: &serde_json::Map<String, serde_json::Value>,
+    target_arch: &str,
+) -> Option<(String, String)> {
+    let valid_sha256_for_tag = |tag: &str| -> Option<String> {
+        if !is_safe_homebrew_token(tag) {
+            return None;
+        }
+        let raw_sha = files.get(tag)?.get("sha256")?.as_str()?.trim();
+        (raw_sha.len() == 64 && raw_sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| raw_sha.to_ascii_lowercase())
+    };
+
+    match target_arch {
+        "aarch64" => {
+            for preferred in ["arm64_sonoma", "arm64_sequoia", "arm64_tahoe"] {
+                if let Some(sha) = valid_sha256_for_tag(preferred) {
+                    return Some((preferred.to_string(), sha));
+                }
+            }
+            for tag in files.keys() {
+                if tag.starts_with("arm64_")
+                    && !tag.contains("linux")
+                    && let Some(sha) = valid_sha256_for_tag(tag)
+                {
+                    return Some((tag.clone(), sha));
+                }
+            }
+            None
+        }
+        "x86_64" => {
+            for preferred in ["sonoma", "sequoia", "tahoe", "ventura"] {
+                if let Some(sha) = valid_sha256_for_tag(preferred) {
+                    return Some((preferred.to_string(), sha));
+                }
+            }
+            for tag in files.keys() {
+                if !tag.starts_with("arm64_")
+                    && !tag.contains("linux")
+                    && !tag.contains("all")
+                    && let Some(sha) = valid_sha256_for_tag(tag)
+                {
+                    return Some((tag.clone(), sha));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn fetch_github_release_sha256(asset_name: &str) -> Option<String> {
+    const GITHUB_RELEASE_API_URL: &str =
+        "https://api.github.com/repos/cloudflare/cloudflared/releases/latest";
+
+    let run_attempt = |proxy: Option<&str>| -> Option<std::process::Output> {
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.arg("--disable");
+        if let Some(proxy_url) = proxy {
+            cmd.args([
+                "-x",
+                proxy_url,
+                "--connect-timeout",
+                "10",
+                "--speed-limit",
+                "10240",
+                "--speed-time",
+                "15",
+            ]);
+        } else {
+            cmd.args(["--connect-timeout", "10"]);
+        }
+        cmd.args([
             "--proto",
             "=https",
             "--tlsv1.2",
@@ -1373,13 +1727,18 @@ fn fetch_github_release_sha256(asset_name: &str) -> Option<String> {
             "15",
             "-H",
             "User-Agent: Share-File-MCP",
-            "https://api.github.com/repos/cloudflare/cloudflared/releases/latest",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
+            "--",
+            GITHUB_RELEASE_API_URL,
+        ]);
+        cmd.output().ok().filter(|out| out.status.success())
+    };
+
+    let output =
+        if let Some(proxy_url) = crate::updater::system_proxy_for_url(GITHUB_RELEASE_API_URL) {
+            run_attempt(Some(&proxy_url)).or_else(|| run_attempt(None))?
+        } else {
+            run_attempt(None)?
+        };
     let body = std::str::from_utf8(&output.stdout).ok()?;
     extract_github_asset_sha256(body, asset_name)
 }
@@ -1565,9 +1924,10 @@ mod tests {
 
     use super::{
         CLOUDFLARE_MISSING_BIN_ERROR, CloudflareNamedConfigView, CloudflareNamedInput,
-        CloudflaredStatus, RECONNECTING_ERROR_MESSAGE, TunnelStatus, cloudflare_named_registered,
-        cloudflare_quick_endpoint, cloudflared_release_asset_name, extract_github_asset_sha256,
-        find_cloudflared_binary_with, hex_encode, hosted_endpoint, validate_cloudflare_token,
+        CloudflaredStatus, HomebrewBottleSpec, RECONNECTING_ERROR_MESSAGE, TunnelStatus,
+        cloudflare_named_registered, cloudflare_quick_endpoint, cloudflared_release_asset_name,
+        current_cloudflared_arch, extract_github_asset_sha256, find_cloudflared_binary_with,
+        hex_encode, hosted_endpoint, resolve_homebrew_bottle_for_arch, validate_cloudflare_token,
         validate_domain, validate_ssh_host, validate_ssh_user,
     };
 
@@ -2367,5 +2727,390 @@ mod tests {
 
         manager.stop();
         fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn homebrew_formula_parser_selects_compatible_bottle_tag_handles_rebuild_and_rejects_bad_inputs()
+    {
+        let sha_golden = "4db2bbca50d671e709d829bd83c825d2dc540d5eabf14f3dca91f3a1734456a7";
+        let sha_tahoe = "64c57a7ef8c9291f5d9fb19c824ff33241cf08cfbc37c73156c177410d1248b1";
+        let sha_sequoia = "c7208601bb847913630661db3bdeef3f9452e62eb67ccaafbaa5fe75f077afdd";
+        let sha_x64_sequoia = "9f10b731823c974a4f3bc4f0c5f5a1234567890abcdef1234567890abcdef123";
+
+        let tuna_json = format!(
+            r#"{{
+                "versions": {{ "stable": "2026.12.1" }},
+                "revision": 0,
+                "bottle": {{
+                    "stable": {{
+                        "rebuild": 0,
+                        "files": {{
+                            "arm64_golden_gate": {{ "sha256": "{sha_golden}" }},
+                            "arm64_tahoe": {{ "sha256": "{sha_tahoe}" }},
+                            "arm64_sequoia": {{ "sha256": "{sha_sequoia}" }},
+                            "arm64_linux": {{ "sha256": "{}" }},
+                            "tahoe": {{ "sha256": "{}" }},
+                            "sequoia": {{ "sha256": "{sha_x64_sequoia}" }},
+                            "x86_64_linux": {{ "sha256": "{}" }}
+                        }}
+                    }}
+                }}
+            }}"#,
+            "1".repeat(64),
+            "2".repeat(64),
+            "3".repeat(64),
+        );
+
+        // Prefer arm64_sequoia over arm64_tahoe and arm64_golden_gate when arm64_sonoma is absent.
+        let arm_spec = resolve_homebrew_bottle_for_arch(
+            &tuna_json,
+            "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/",
+            "aarch64",
+        )
+        .unwrap();
+        assert_eq!(
+            arm_spec,
+            HomebrewBottleSpec {
+                version: "2026.12.1".into(),
+                tag: "arm64_sequoia".into(),
+                rebuild: 0,
+                sha256: sha_sequoia.into(),
+                archive_name: "cloudflared-2026.12.1.arm64_sequoia.bottle.tar.gz".into(),
+                download_url: "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/cloudflared-2026.12.1.arm64_sequoia.bottle.tar.gz".into(),
+                tar_member_path: "cloudflared/2026.12.1/bin/cloudflared".into(),
+            }
+        );
+
+        // On x86_64, prefer sequoia over tahoe and skip arm64_* and x86_64_linux.
+        let x64_spec = resolve_homebrew_bottle_for_arch(
+            &tuna_json,
+            "https://mirrors.bfsu.edu.cn/homebrew-bottles",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(x64_spec.tag, "sequoia");
+        assert_eq!(x64_spec.sha256, sha_x64_sequoia);
+        assert_eq!(
+            x64_spec.download_url,
+            "https://mirrors.bfsu.edu.cn/homebrew-bottles/cloudflared-2026.12.1.sequoia.bottle.tar.gz"
+        );
+
+        // When rebuild > 0 (and arm64_sonoma is available), prefer arm64_sonoma and include `.bottle.{rebuild}.tar.gz`.
+        let sha_sonoma = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let rebuild_json = format!(
+            r#"{{
+                "versions": {{ "stable": "2026.12.2" }},
+                "revision": 1,
+                "bottle": {{
+                    "stable": {{
+                        "rebuild": 2,
+                        "files": {{
+                            "arm64_sonoma": {{ "sha256": "{}" }},
+                            "arm64_sequoia": {{ "sha256": "{sha_sequoia}" }}
+                        }}
+                    }}
+                }}
+            }}"#,
+            sha_sonoma.to_ascii_uppercase()
+        );
+        let rebuild_spec = resolve_homebrew_bottle_for_arch(
+            &rebuild_json,
+            "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles",
+            "aarch64",
+        )
+        .unwrap();
+        assert_eq!(rebuild_spec.version, "2026.12.2_1");
+        assert_eq!(rebuild_spec.tag, "arm64_sonoma");
+        assert_eq!(rebuild_spec.rebuild, 2);
+        assert_eq!(rebuild_spec.sha256, sha_sonoma);
+        assert_eq!(
+            rebuild_spec.download_url,
+            "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/cloudflared-2026.12.2_1.arm64_sonoma.bottle.2.tar.gz"
+        );
+        assert_eq!(
+            rebuild_spec.tar_member_path,
+            "cloudflared/2026.12.2_1/bin/cloudflared"
+        );
+
+        // Reject path traversal in versions.stable or missing/short sha256.
+        for unsafe_ver in ["../2026.12.1", "2026.12.1/../../evil", "-bad", ""] {
+            let bad_ver_json = format!(
+                r#"{{
+                    "versions": {{ "stable": "{unsafe_ver}" }},
+                    "bottle": {{ "stable": {{ "files": {{ "arm64_sequoia": {{ "sha256": "{sha_sequoia}" }} }} }} }}
+                }}"#
+            );
+            assert!(
+                resolve_homebrew_bottle_for_arch(
+                    &bad_ver_json,
+                    "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles",
+                    "aarch64"
+                )
+                .is_err()
+            );
+        }
+
+        let bad_sha_json = r#"{
+            "versions": { "stable": "2026.12.1" },
+            "bottle": {
+                "stable": {
+                    "files": {
+                        "arm64_sequoia": { "sha256": "not-a-64-char-hex" },
+                        "arm64_linux": { "sha256": "c7208601bb847913630661db3bdeef3f9452e62eb67ccaafbaa5fe75f077afdd" }
+                    }
+                }
+            }
+        }"#;
+        assert!(
+            resolve_homebrew_bottle_for_arch(
+                bad_sha_json,
+                "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles",
+                "aarch64"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn homebrew_mirror_installer_extracts_3_level_bottle_enforces_sha256_and_rejects_symlinks() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_dir = unique_temp_dir("share-file-mcp-homebrew-bottle");
+        let mirror_dir = root_dir.join("mirror");
+        let formula_dir = mirror_dir.join("api").join("formula");
+        let staging_dir = root_dir.join("staging");
+        let data_dir = root_dir.join("data");
+        fs::create_dir_all(&formula_dir).unwrap();
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Build authentic 3-level Homebrew bottle layout: `cloudflared/2026.12.1/bin/cloudflared`.
+        let cellar_bin_dir = staging_dir
+            .join("cloudflared")
+            .join("2026.12.1")
+            .join("bin");
+        fs::create_dir_all(&cellar_bin_dir).unwrap();
+        let staged_bin = cellar_bin_dir.join("cloudflared");
+        fs::write(
+            &staged_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'cloudflared version 2026.12.1'\n  exit 0\nfi\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tag = if current_cloudflared_arch() == "aarch64" {
+            "arm64_sequoia"
+        } else {
+            "sequoia"
+        };
+        let bottle_filename = format!("cloudflared-2026.12.1.{tag}.bottle.tar.gz");
+        let bottle_path = mirror_dir.join(&bottle_filename);
+        let tar_status = Command::new("/usr/bin/tar")
+            .arg("-czf")
+            .arg(&bottle_path)
+            .arg("-C")
+            .arg(&staging_dir)
+            .arg("cloudflared")
+            .status()
+            .unwrap();
+        assert!(tar_status.success(), "failed to build mock bottle tar.gz");
+
+        let bottle_bytes = fs::read(&bottle_path).unwrap();
+        let bottle_sha = hex_encode(Sha256::digest(&bottle_bytes).as_slice());
+
+        // 1. Tampered SHA-256 in formula metadata must abort BEFORE extracting.
+        let tampered_formula = format!(
+            r#"{{
+                "versions": {{ "stable": "2026.12.1" }},
+                "bottle": {{ "stable": {{ "rebuild": 0, "files": {{ "{tag}": {{ "sha256": "{}" }} }} }} }}
+            }}"#,
+            "0".repeat(64)
+        );
+        fs::write(formula_dir.join("cloudflared.json"), tampered_formula).unwrap();
+
+        let mirror_url = format!("file://{}", mirror_dir.display());
+        let manager = crate::tunnel::TunnelManager::new(
+            data_dir.clone(),
+            46200,
+            crate::mcp::RemoteHostAllowlist::default(),
+        );
+        let sha_err = manager
+            .install_cloudflared_from_homebrew_mirror(&mirror_url)
+            .unwrap_err();
+        assert!(sha_err.contains("SHA-256"), "unexpected error: {sha_err}");
+        assert!(!data_dir.join("bin").join("cloudflared").exists());
+
+        // 2. Valid SHA-256 succeeds, extracts 3-level binary, verifies `--version`, and marks managed.
+        let valid_formula = format!(
+            r#"{{
+                "versions": {{ "stable": "2026.12.1" }},
+                "bottle": {{ "stable": {{ "rebuild": 0, "files": {{ "{tag}": {{ "sha256": "{bottle_sha}" }} }} }} }}
+            }}"#
+        );
+        fs::write(formula_dir.join("cloudflared.json"), valid_formula).unwrap();
+
+        let installed = manager
+            .install_cloudflared_from_homebrew_mirror(&mirror_url)
+            .unwrap();
+        let managed_bin = data_dir.join("bin").join("cloudflared");
+        assert_eq!(
+            installed,
+            CloudflaredStatus {
+                installed: true,
+                path: Some(managed_bin.to_string_lossy().into_owned()),
+                managed: true,
+            }
+        );
+        assert!(managed_bin.is_file());
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&managed_bin).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // 3. Symlink inside bottle archive at `cloudflared/2026.12.1/bin/cloudflared` must be rejected.
+        #[cfg(unix)]
+        {
+            let sym_data_dir = root_dir.join("sym-data");
+            let sym_staging = root_dir.join("sym-staging");
+            let sym_bin_dir = sym_staging
+                .join("cloudflared")
+                .join("2026.12.1")
+                .join("bin");
+            fs::create_dir_all(&sym_bin_dir).unwrap();
+            std::os::unix::fs::symlink("/bin/echo", sym_bin_dir.join("cloudflared")).unwrap();
+
+            let sym_bottle_path = mirror_dir.join(&bottle_filename);
+            let sym_tar = Command::new("/usr/bin/tar")
+                .arg("-czf")
+                .arg(&sym_bottle_path)
+                .arg("-C")
+                .arg(&sym_staging)
+                .arg("cloudflared")
+                .status()
+                .unwrap();
+            assert!(sym_tar.success());
+            let sym_sha =
+                hex_encode(Sha256::digest(fs::read(&sym_bottle_path).unwrap()).as_slice());
+            let sym_formula = format!(
+                r#"{{
+                    "versions": {{ "stable": "2026.12.1" }},
+                    "bottle": {{ "stable": {{ "rebuild": 0, "files": {{ "{tag}": {{ "sha256": "{sym_sha}" }} }} }} }}
+                }}"#
+            );
+            fs::write(formula_dir.join("cloudflared.json"), sym_formula).unwrap();
+
+            let sym_manager = crate::tunnel::TunnelManager::new(
+                sym_data_dir.clone(),
+                46201,
+                crate::mcp::RemoteHostAllowlist::default(),
+            );
+            let sym_err = sym_manager
+                .install_cloudflared_from_homebrew_mirror(&mirror_url)
+                .unwrap_err();
+            assert!(sym_err.contains("类型无效"), "unexpected error: {sym_err}");
+            assert!(!sym_data_dir.join("bin").join("cloudflared").exists());
+        }
+
+        fs::remove_dir_all(root_dir).unwrap();
+    }
+
+    #[test]
+    fn scutil_proxy_parser_prioritizes_https_http_socks_and_ignores_unsafe_or_local_urls() {
+        use crate::updater::{parse_scutil_proxy_output, should_use_system_proxy_for_url};
+
+        let clash_scutil = r#"<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : localhost
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7898
+  SOCKSProxy : 127.0.0.1
+}"#;
+        assert_eq!(
+            parse_scutil_proxy_output(clash_scutil).as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+
+        let http_only = r#"<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : proxy.local-lan.example
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+}"#;
+        assert_eq!(
+            parse_scutil_proxy_output(http_only).as_deref(),
+            Some("http://proxy.local-lan.example:7890")
+        );
+
+        let socks_only = r#"<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1086
+  SOCKSProxy : ::1
+}"#;
+        assert_eq!(
+            parse_scutil_proxy_output(socks_only).as_deref(),
+            Some("socks5h://[::1]:1086")
+        );
+
+        let bracketed_ipv6 = "HTTPSEnable : 1\nHTTPSProxy : [::1]\nHTTPSPort : 6152\n";
+        assert_eq!(
+            parse_scutil_proxy_output(bracketed_ipv6).as_deref(),
+            Some("http://[::1]:6152")
+        );
+
+        let all_disabled = "HTTPEnable : 0\nHTTPSEnable : 0\nSOCKSEnable : 0\n";
+        assert_eq!(parse_scutil_proxy_output(all_disabled), None);
+
+        // Reject option injection, shell metacharacters, embedded credentials/ports, and invalid ports.
+        for bad in [
+            "HTTPSEnable : 1\nHTTPSProxy : -oEvil\nHTTPSPort : 7890\n",
+            "HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1;rm\nHTTPSPort : 7890\n",
+            "HTTPSEnable : 1\nHTTPSProxy : user@127.0.0.1\nHTTPSPort : 7890\n",
+            "HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1:8080\nHTTPSPort : 7890\n",
+            "HTTPSEnable : 1\nHTTPSProxy : 127..0.0.1\nHTTPSPort : 7890\n",
+            "HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 0\n",
+            "HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 70000\n",
+            "HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : abc\n",
+        ] {
+            assert_eq!(
+                parse_scutil_proxy_output(bad),
+                None,
+                "expected bad scutil input to be rejected: {bad}"
+            );
+        }
+
+        // System proxy applies only to external https:// URLs, never file:// or localhost http(s).
+        assert!(should_use_system_proxy_for_url(
+            "https://api.github.com/repos/Cunninger/share_file_mcp/releases/latest"
+        ));
+        assert!(should_use_system_proxy_for_url(
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz"
+        ));
+        assert!(!should_use_system_proxy_for_url(
+            "file:///tmp/mock-cloudflared.tgz"
+        ));
+        assert!(!should_use_system_proxy_for_url(
+            "http://127.0.0.1:54321/repos/Cunninger/share_file_mcp/releases/latest"
+        ));
+        assert!(!should_use_system_proxy_for_url(
+            "https://127.0.0.1:8443/mcp"
+        ));
+        assert!(!should_use_system_proxy_for_url("https://localhost/mcp"));
+        assert!(!should_use_system_proxy_for_url("https://[::1]:8443/mcp"));
     }
 }

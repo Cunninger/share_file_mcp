@@ -3,8 +3,9 @@ use std::{
     env,
     fs,
     io::Read,
+    net::Ipv6Addr,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
 };
 
 use serde::{Deserialize, Serialize};
@@ -83,22 +84,7 @@ pub fn check_for_update_with_api_url(
         return Err("更新检查地址无效".into());
     }
 
-    let output = Command::new("/usr/bin/curl")
-        .args([
-            "-sSL",
-            "--max-time",
-            "15",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: Share-File-MCP",
-            "--write-out",
-            "\n%{http_code}",
-            "--",
-            api_url,
-        ])
-        .output()
-        .map_err(|err| format!("调用 curl 检查更新失败: {err}"))?;
+    let output = fetch_update_api_response(api_url)?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -379,12 +365,254 @@ fn validate_download_url(url: &str) -> Result<(), String> {
     Err("不受信任的更新下载地址，已拒绝下载".into())
 }
 
+const PROXY_ENV_KEYS: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
+
+pub(crate) fn has_explicit_proxy_env() -> bool {
+    PROXY_ENV_KEYS.iter().any(|key| {
+        env::var(key)
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
+pub(crate) fn detect_macos_system_proxy() -> Option<String> {
+    if has_explicit_proxy_env() {
+        return None;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/sbin/scutil")
+            .arg("--proxy")
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = std::str::from_utf8(&output.stdout).ok()?;
+        parse_scutil_proxy_output(text)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn system_proxy_for_url(url: &str) -> Option<String> {
+    if !should_use_system_proxy_for_url(url) {
+        return None;
+    }
+    detect_macos_system_proxy()
+}
+
+pub(crate) fn should_use_system_proxy_for_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.len() <= "https://".len()
+        || !trimmed[..8].eq_ignore_ascii_case("https://")
+    {
+        return false;
+    }
+    let after_scheme = &trimmed[8..];
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+        && !host.eq_ignore_ascii_case("localhost")
+        && host != "127.0.0.1"
+        && host != "::1"
+}
+
+pub(crate) fn parse_scutil_proxy_output(output: &str) -> Option<String> {
+    let mut https_enable: Option<&str> = None;
+    let mut https_proxy: Option<&str> = None;
+    let mut https_port: Option<&str> = None;
+    let mut http_enable: Option<&str> = None;
+    let mut http_proxy: Option<&str> = None;
+    let mut http_port: Option<&str> = None;
+    let mut socks_enable: Option<&str> = None;
+    let mut socks_proxy: Option<&str> = None;
+    let mut socks_port: Option<&str> = None;
+
+    let mut brace_depth: usize = 0;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+        let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+
+        if brace_depth <= 1
+            && opens == 0
+            && closes == 0
+            && let Some((raw_key, raw_val)) = trimmed.split_once(':')
+        {
+            let key = raw_key.trim();
+            let val = raw_val.trim();
+            match key {
+                "HTTPSEnable" => https_enable = Some(val),
+                "HTTPSProxy" => https_proxy = Some(val),
+                "HTTPSPort" => https_port = Some(val),
+                "HTTPEnable" => http_enable = Some(val),
+                "HTTPProxy" => http_proxy = Some(val),
+                "HTTPPort" => http_port = Some(val),
+                "SOCKSEnable" => socks_enable = Some(val),
+                "SOCKSProxy" => socks_proxy = Some(val),
+                "SOCKSPort" => socks_port = Some(val),
+                _ => {}
+            }
+        }
+
+        brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+    }
+
+    if https_enable == Some("1")
+        && let Some(proxy_url) = format_validated_proxy_url("http", https_proxy, https_port)
+    {
+        return Some(proxy_url);
+    }
+    if http_enable == Some("1")
+        && let Some(proxy_url) = format_validated_proxy_url("http", http_proxy, http_port)
+    {
+        return Some(proxy_url);
+    }
+    if socks_enable == Some("1")
+        && let Some(proxy_url) = format_validated_proxy_url("socks5h", socks_proxy, socks_port)
+    {
+        return Some(proxy_url);
+    }
+
+    None
+}
+
+fn format_validated_proxy_url(
+    scheme: &str,
+    raw_host: Option<&str>,
+    raw_port: Option<&str>,
+) -> Option<String> {
+    let host = raw_host?.trim();
+    let port_num: u16 = raw_port?.trim().parse().ok()?;
+    if port_num == 0 || host.is_empty() || host.len() > 255 || host.starts_with('-') {
+        return None;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+        return None;
+    }
+
+    let formatted_host = if host.starts_with('[') || host.ends_with(']') {
+        let inner = host.strip_prefix('[')?.strip_suffix(']')?;
+        inner.parse::<Ipv6Addr>().ok()?;
+        format!("[{inner}]")
+    } else if host.contains(':') {
+        host.parse::<Ipv6Addr>().ok()?;
+        format!("[{host}]")
+    } else {
+        if host.starts_with('.') || host.contains("..") {
+            return None;
+        }
+        host.to_string()
+    };
+
+    Some(format!("{scheme}://{formatted_host}:{port_num}"))
+}
+
+fn fetch_update_api_response(api_url: &str) -> Result<Output, String> {
+    let run_attempt = |proxy: Option<&str>| -> Result<Output, String> {
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.arg("--disable");
+        if let Some(proxy_url) = proxy {
+            cmd.args([
+                "-x",
+                proxy_url,
+                "--connect-timeout",
+                "10",
+                "--speed-limit",
+                "10240",
+                "--speed-time",
+                "15",
+            ]);
+        }
+        cmd.args([
+            "-sSL",
+            "--max-time",
+            "15",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Share-File-MCP",
+            "--write-out",
+            "\n%{http_code}",
+            "--",
+            api_url,
+        ]);
+        cmd.output()
+            .map_err(|err| format!("调用 curl 检查更新失败: {err}"))
+    };
+
+    if let Some(proxy_url) = system_proxy_for_url(api_url)
+        && let Ok(first) = run_attempt(Some(&proxy_url))
+        && first.status.success()
+        && is_usable_update_api_http_status(&first.stdout)
+    {
+        return Ok(first);
+    }
+
+    run_attempt(None)
+}
+
+fn is_usable_update_api_http_status(stdout: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return false;
+    };
+    let Some((_, status_str)) = text.rsplit_once('\n') else {
+        return false;
+    };
+    let Ok(code) = status_str.trim().parse::<u16>() else {
+        return false;
+    };
+    (200..300).contains(&code) || code == 404
+}
+
 fn curl_download_to_file(url: &str, dest: &Path, max_time_secs: &str) -> Result<(), String> {
     let dest_arg = dest
         .to_str()
         .ok_or_else(|| "下载目标路径包含无效 UTF-8 字符".to_string())?;
-    let output = Command::new("/usr/bin/curl")
-        .args([
+    let trimmed_url = url.trim();
+
+    let run_attempt = |proxy: Option<&str>| -> Result<Output, String> {
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.arg("--disable");
+        if let Some(proxy_url) = proxy {
+            cmd.args([
+                "-x",
+                proxy_url,
+                "--connect-timeout",
+                "10",
+                "--speed-limit",
+                "10240",
+                "--speed-time",
+                "15",
+            ]);
+        }
+        cmd.args([
             "-fL",
             "-sS",
             "--max-time",
@@ -394,10 +622,23 @@ fn curl_download_to_file(url: &str, dest: &Path, max_time_secs: &str) -> Result<
             "-o",
             dest_arg,
             "--",
-            url.trim(),
-        ])
-        .output()
-        .map_err(|err| format!("调用 curl 下载失败: {err}"))?;
+            trimmed_url,
+        ]);
+        cmd.output()
+            .map_err(|err| format!("调用 curl 下载失败: {err}"))
+    };
+
+    let output = if let Some(proxy_url) = system_proxy_for_url(trimmed_url) {
+        match run_attempt(Some(&proxy_url)) {
+            Ok(first) if first.status.success() => first,
+            _ => {
+                let _ = fs::remove_file(dest);
+                run_attempt(None)?
+            }
+        }
+    } else {
+        run_attempt(None)?
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -413,8 +654,23 @@ fn curl_download_to_file(url: &str, dest: &Path, max_time_secs: &str) -> Result<
 }
 
 fn curl_fetch_text(url: &str, max_time_secs: &str) -> Result<String, String> {
-    let output = Command::new("/usr/bin/curl")
-        .args([
+    let trimmed_url = url.trim();
+    let run_attempt = |proxy: Option<&str>| -> Result<Output, String> {
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.arg("--disable");
+        if let Some(proxy_url) = proxy {
+            cmd.args([
+                "-x",
+                proxy_url,
+                "--connect-timeout",
+                "10",
+                "--speed-limit",
+                "10240",
+                "--speed-time",
+                "15",
+            ]);
+        }
+        cmd.args([
             "-fL",
             "-sS",
             "--max-time",
@@ -422,10 +678,20 @@ fn curl_fetch_text(url: &str, max_time_secs: &str) -> Result<String, String> {
             "-H",
             "User-Agent: Share-File-MCP",
             "--",
-            url.trim(),
-        ])
-        .output()
-        .map_err(|err| format!("调用 curl 获取文本失败: {err}"))?;
+            trimmed_url,
+        ]);
+        cmd.output()
+            .map_err(|err| format!("调用 curl 获取文本失败: {err}"))
+    };
+
+    let output = if let Some(proxy_url) = system_proxy_for_url(trimmed_url) {
+        match run_attempt(Some(&proxy_url)) {
+            Ok(first) if first.status.success() => first,
+            _ => run_attempt(None)?,
+        }
+    } else {
+        run_attempt(None)?
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
