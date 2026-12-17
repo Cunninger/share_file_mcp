@@ -1,6 +1,6 @@
 [package]
 name = "share-file-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "macOS menu-bar MCP server for sharing authorized local folders with cloud AI"
 authors = ["Share File MCP"]
 edition = "2024"

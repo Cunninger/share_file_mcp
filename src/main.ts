@@ -180,7 +180,7 @@ const downloadUpdateButton = document.querySelector<HTMLButtonElement>("#downloa
 const MASKED_ACCESS_KEY = "••••••••••••••••••••";
 const DEMO_ACCESS_KEY = "sfmcp_live_9k3vQ8mN2xR7pL4wT6yH";
 const DEMO_UPDATE_INFO: UpdateInfo = {
-  currentVersion: "0.1.0",
+  currentVersion: "0.1.1",
   latestVersion: "0.2.0",
   hasUpdate: true,
   releaseUrl: "https://github.com/cunninger/share_file_mcp/releases/tag/v0.2.0",
@@ -269,7 +269,7 @@ function formatCompactLocalUrl(url: string): string {
 
 function formatVersionTag(version: string): string {
   const trimmed = version.trim();
-  if (!trimmed) return "v0.1.0";
+  if (!trimmed) return "v0.1.1";
   return trimmed.startsWith("v") || trimmed.startsWith("V")
     ? `v${trimmed.slice(1)}`
     : `v${trimmed}`;
@@ -907,8 +907,8 @@ function syncCheckUpdateButton() {
 }
 
 function syncUpdateSheetView() {
-  const currentVer = formatVersionTag(updateInfo?.currentVersion ?? "0.1.0");
-  const latestVer = formatVersionTag(updateInfo?.latestVersion ?? "0.1.0");
+  const currentVer = formatVersionTag(updateInfo?.currentVersion ?? "0.1.1");
+  const latestVer = formatVersionTag(updateInfo?.latestVersion ?? "0.1.1");
   sheetUpdateTitle.textContent = `发现新版本 ${latestVer}`;
   sheetUpdateSubtitle.textContent = `当前版本 ${currentVer} · 下载后自动校验 SHA-256 并在访达中定位`;
 
@@ -1544,7 +1544,7 @@ function initBrowserDemoPreview() {
       ? DEMO_UPDATE_INFO
       : {
           ...DEMO_UPDATE_INFO,
-          latestVersion: "0.1.0",
+          latestVersion: "0.1.1",
           hasUpdate: false,
         },
   );

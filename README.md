@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Cunninger/share_file_mcp/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.0-262523?style=flat-square" alt="Latest Release v0.1.0" /></a>
+  <a href="https://github.com/Cunninger/share_file_mcp/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.1-262523?style=flat-square" alt="Latest Release v0.1.1" /></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20arm64%20%C2%B7%20x64-52504B?style=flat-square" alt="Platform macOS arm64 · x64" />
   <img src="https://img.shields.io/badge/Size-~3.8%20MB-2E9E62?style=flat-square" alt="Installer Size ~3.8 MB" />
   <img src="https://img.shields.io/badge/Stack-Tauri%20v2%20%C2%B7%20Rust-7C7972?style=flat-square" alt="Stack Tauri v2 · Rust" />
@@ -38,7 +38,7 @@
 
 - **目录级句柄沙箱**：基于 `cap-std` 目录句柄限定访问根目录，从底层拦截 `..` 路径穿越与符号链接越界；文件删除统一移入 macOS 废纸篓以便恢复；支持一键开启**只读保护模式**（主窗口与顶部菜单栏实时同步）。
 - **云端 AI 双模式接入**：既支持一键复制 `?secret-key=` 免密链接在 ChatGPT（`No Auth`）或 Gemini 中直接连通，也内置标准 **OAuth 2.1 + PKCE** 动态客户端注册与浏览器授权确认页，适配 Gemini、ChatGPT、Claude 并支持按客户端独立撤销会话。
-- **四种公网通道与自动重连**：无需配置路由器端口映射。应用内置 `cloudflared` 自动下载与 SHA-256 校验（免 Homebrew），提供 **Cloudflare 临时隧道**、**Cloudflare 固定域名**、**`localhost.run` 托管通道**与**自备 SSH + Caddy 服务器**；Mac 合盖休眠唤醒或网络波动断线后按指数退避（`2s → 30s`）自动恢复连接。
+- **四种公网通道与自动重连**：无需配置路由器端口映射。应用内置 `cloudflared` 清华 TUNA 国内镜像高速下载与 SHA-256 校验（免 Homebrew），提供 **Cloudflare 临时隧道**、**Cloudflare 固定域名**、**`localhost.run` 托管通道**与**自备 SSH + Caddy 服务器**；Mac 合盖休眠唤醒或网络波动断线后按指数退避（`2s → 30s`）自动恢复连接。
 - **原生轻量常驻**：安装包约 `3.8 MB`，适配亮/暗双色外观。支持登录静默自启、关闭窗口自动隐藏 Dock 图标的**纯菜单栏模式**，以及应用内版本检查与安装包 `SHA256SUMS.txt` 校验更新。
 
 ## 下载安装
