@@ -661,7 +661,7 @@ pub(crate) fn should_use_system_proxy_for_url(url: &str) -> bool {
         && host != "::1"
 }
 
-pub(crate) fn parse_scutil_proxy_output(output: &str) -> Option<String> {
+pub fn parse_scutil_proxy_output(output: &str) -> Option<String> {
     let mut https_enable: Option<&str> = None;
     let mut https_proxy: Option<&str> = None;
     let mut https_port: Option<&str> = None;
