@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS DMG (${{ matrix.target }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup Rust stable toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust target artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          key: ${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri macOS DMG
+        env:
+          CI: "true"
+        run: npm run tauri build -- --target ${{ matrix.target }} --bundles dmg
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.target }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+
+  publish-release:
+    name: Checksums & GitHub Release
+    needs: build-macos
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all macOS DMG artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dmg-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Normalize filenames and generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          shopt -s nullglob
+          for file in *.dmg; do
+            normalized="${file// /.}"
+            if [ "$file" != "$normalized" ]; then
+              mv "$file" "$normalized"
+            fi
+          done
+          sha256sum *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-bundle
+          path: |
+            release-assets/*.dmg
+            release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.dmg
+            release-assets/SHA256SUMS.txt
+          body: |
+            ### 安装包选择与安装说明
+
+            - **Apple Silicon (M1 / M2 / M3 / M4)**：请下载文件名包含 `aarch64.dmg` 的安装包
+            - **Intel Mac**：请下载文件名包含 `x64.dmg` 的安装包
+
+            1. 双击打开下载的 `.dmg` 镜像，将 **Share File MCP.app** 拖入 `/Applications`（应用程序）文件夹。
+            2. 由于本项目为开源免签名构建，首次打开时若 macOS 提示“无法打开”或“已损坏”，请在“终端 (Terminal)”执行以下命令移除隔离属性后再启动：
+
+            ```bash
+            xattr -cr "/Applications/Share File MCP.app"
+            ```
+
+            ### 完整性校验（SHA-256）
+
+            应用内置更新器会在下载完成后自动校验 `SHA256SUMS.txt`。如需手动校验，可在下载目录执行：
+
+            ```bash
+            shasum -a 256 -c SHA256SUMS.txt
+            ```

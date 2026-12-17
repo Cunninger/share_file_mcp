@@ -1,0 +1,635 @@
+use std::{
+    cmp::Ordering,
+    env,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const DEFAULT_UPDATE_API_URL: &str =
+    "https://api.github.com/repos/Cunninger/share_file_mcp/releases/latest";
+pub const DEFAULT_RELEASES_URL: &str = "https://github.com/Cunninger/share_file_mcp/releases";
+pub const UPDATE_API_URL_ENV: &str = "SHARE_FILE_MCP_UPDATE_API_URL";
+pub const ALLOW_FILE_URL_ENV: &str = "SHARE_FILE_MCP_UPDATE_ALLOW_FILE_URL";
+
+const ALLOWED_HTTPS_PREFIXES: &[&str] = &[
+    "https://github.com/Cunninger/share_file_mcp/",
+    "https://objects.githubusercontent.com/",
+];
+const SHA256_MISMATCH_ERROR: &str = "安装包 SHA-256 校验失败，已取消更新";
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub release_notes: String,
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub sha256_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadResult {
+    pub file_path: String,
+    pub sha256_verified: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct GithubReleaseResponse {
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubReleaseAsset>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct GithubReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+}
+
+pub fn check_for_update(current_version: &str) -> Result<UpdateInfo, String> {
+    let api_url = env::var(UPDATE_API_URL_ENV)
+        .ok()
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty())
+        .unwrap_or_else(|| DEFAULT_UPDATE_API_URL.to_string());
+    check_for_update_with_api_url(current_version, &api_url)
+}
+
+pub fn check_for_update_with_api_url(
+    current_version: &str,
+    api_url: &str,
+) -> Result<UpdateInfo, String> {
+    let normalized_current = normalize_version(current_version);
+    if normalized_current.is_empty() {
+        return Err("当前版本号不能为空".into());
+    }
+    // Validate current_version is parseable SemVer upfront.
+    let current_semver = SemVer::parse(&normalized_current)?;
+
+    if api_url.is_empty() || api_url.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+        return Err("更新检查地址无效".into());
+    }
+
+    let output = Command::new("/usr/bin/curl")
+        .args([
+            "-sSL",
+            "--max-time",
+            "15",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Share-File-MCP",
+            "--write-out",
+            "\n%{http_code}",
+            "--",
+            api_url,
+        ])
+        .output()
+        .map_err(|err| format!("调用 curl 检查更新失败: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("退出码 {:?}", output.status.code())
+        } else {
+            stderr
+        };
+        return Err(format!("检查更新网络请求失败: {detail}"));
+    }
+
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|err| format!("更新响应包含无效 UTF-8 数据: {err}"))?;
+    let (body_str, status_str) = stdout
+        .rsplit_once('\n')
+        .ok_or_else(|| "无法解析更新响应状态码".to_string())?;
+    let http_code: u16 = status_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("无效的 HTTP 状态码: {}", status_str.trim()))?;
+
+    if http_code == 404 {
+        return Ok(UpdateInfo {
+            current_version: normalized_current.clone(),
+            latest_version: normalized_current,
+            has_update: false,
+            release_url: DEFAULT_RELEASES_URL.to_string(),
+            release_notes: String::new(),
+            asset_name: None,
+            asset_url: None,
+            sha256_url: None,
+        });
+    }
+
+    let is_file_response = api_url.starts_with("file://") && http_code == 0;
+    if !is_file_response && !(200..300).contains(&http_code) {
+        return Err(format!("检查更新失败（HTTP {http_code}）"));
+    }
+
+    let release: GithubReleaseResponse = serde_json::from_str(body_str)
+        .map_err(|err| format!("解析 GitHub Release 响应失败: {err}"))?;
+
+    let latest_version = normalize_version(&release.tag_name);
+    if latest_version.is_empty() {
+        return Err("GitHub Release 缺少有效的 tag_name".into());
+    }
+    let latest_semver = SemVer::parse(&latest_version)?;
+    let has_update = latest_semver > current_semver;
+
+    let release_url = if release.html_url.trim().is_empty() {
+        DEFAULT_RELEASES_URL.to_string()
+    } else {
+        release.html_url.trim().to_string()
+    };
+    let release_notes = release.body.unwrap_or_default();
+
+    let selected_dmg = select_dmg_asset_for_arch(&release.assets, current_target_arch());
+    let sha256_url = release
+        .assets
+        .iter()
+        .find(|asset| asset.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|asset| asset.browser_download_url.clone());
+
+    Ok(UpdateInfo {
+        current_version: normalized_current,
+        latest_version,
+        has_update,
+        release_url,
+        release_notes,
+        asset_name: selected_dmg.map(|asset| asset.name.clone()),
+        asset_url: selected_dmg.map(|asset| asset.browser_download_url.clone()),
+        sha256_url,
+    })
+}
+
+pub fn download_update(
+    asset_url: &str,
+    asset_name: &str,
+    sha256_url: Option<&str>,
+    downloads_dir: &Path,
+    reveal_in_finder: bool,
+) -> Result<UpdateDownloadResult, String> {
+    let safe_name = sanitize_dmg_asset_name(asset_name)?;
+    validate_download_url(asset_url)?;
+    if let Some(sums_url) = sha256_url {
+        validate_download_url(sums_url)?;
+    }
+
+    fs::create_dir_all(downloads_dir)
+        .map_err(|err| format!("创建下载目录失败: {err}"))?;
+
+    let part_path = downloads_dir.join(format!("{safe_name}.part"));
+    let dest_path = downloads_dir.join(&safe_name);
+    let _ = fs::remove_file(&part_path);
+
+    let download_res = curl_download_to_file(asset_url, &part_path, "300");
+    if let Err(err) = download_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    let sha256_verified = if let Some(sums_url) = sha256_url {
+        let sums_text = match curl_fetch_text(sums_url, "30") {
+            Ok(text) => text,
+            Err(err) => {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!("获取 SHA256SUMS.txt 失败: {err}"));
+            }
+        };
+
+        let expected_hex = match find_expected_sha256(&sums_text, &safe_name) {
+            Some(hex) => hex,
+            None => {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!(
+                    "SHA256SUMS.txt 中未找到安装包 {safe_name} 的校验记录"
+                ));
+            }
+        };
+
+        let actual_hex = match compute_file_sha256_hex(&part_path) {
+            Ok(hex) => hex,
+            Err(err) => {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!("计算安装包 SHA-256 失败: {err}"));
+            }
+        };
+
+        if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
+            let _ = fs::remove_file(&part_path);
+            return Err(SHA256_MISMATCH_ERROR.into());
+        }
+
+        true
+    } else {
+        false
+    };
+
+    if let Err(err) = fs::rename(&part_path, &dest_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("保存安装包失败: {err}"));
+    }
+
+    if reveal_in_finder {
+        let _ = Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&dest_path)
+            .status();
+    }
+
+    Ok(UpdateDownloadResult {
+        file_path: dest_path.display().to_string(),
+        sha256_verified,
+    })
+}
+
+pub fn compare_semver(a: &str, b: &str) -> Result<Ordering, String> {
+    let lhs = SemVer::parse(a)?;
+    let rhs = SemVer::parse(b)?;
+    Ok(lhs.cmp(&rhs))
+}
+
+pub fn is_newer_version(latest: &str, current: &str) -> Result<bool, String> {
+    Ok(compare_semver(latest, current)? == Ordering::Greater)
+}
+
+pub fn select_dmg_asset_for_arch<'a>(
+    assets: &'a [GithubReleaseAsset],
+    target_arch: &str,
+) -> Option<&'a GithubReleaseAsset> {
+    let dmg_assets: Vec<&GithubReleaseAsset> = assets
+        .iter()
+        .filter(|asset| asset.name.to_ascii_lowercase().ends_with(".dmg"))
+        .collect();
+
+    if dmg_assets.is_empty() {
+        return None;
+    }
+
+    let (preferred_markers, opposite_markers): (&[&str], &[&str]) = match target_arch {
+        "aarch64" => (&["aarch64", "arm64"], &["x86_64", "x64", "intel"]),
+        "x86_64" => (&["x86_64", "x64"], &["aarch64", "arm64"]),
+        _ => (&[], &[]),
+    };
+
+    if !preferred_markers.is_empty()
+        && let Some(found) = dmg_assets.iter().copied().find(|asset| {
+            let lower = asset.name.to_ascii_lowercase();
+            preferred_markers.iter().any(|marker| lower.contains(marker))
+        })
+    {
+        return Some(found);
+    }
+
+    // Fallback to universal / untagged DMG before falling back to any DMG.
+    if let Some(universal) = dmg_assets.iter().copied().find(|asset| {
+        let lower = asset.name.to_ascii_lowercase();
+        !opposite_markers.iter().any(|marker| lower.contains(marker))
+    }) {
+        return Some(universal);
+    }
+
+    dmg_assets.into_iter().next()
+}
+
+pub fn sanitize_dmg_asset_name(asset_name: &str) -> Result<String, String> {
+    let trimmed = asset_name.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains("..") {
+        return Err("无效的安装包文件名".into());
+    }
+
+    let stripped = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    if stripped.is_empty()
+        || stripped == "."
+        || stripped == ".."
+        || stripped.starts_with('.')
+        || !stripped.to_ascii_lowercase().ends_with(".dmg")
+        || stripped.len() <= ".dmg".len()
+    {
+        return Err("安装包文件名必须为有效的 .dmg 文件".into());
+    }
+
+    Ok(stripped.to_string())
+}
+
+fn current_target_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        env::consts::ARCH
+    }
+}
+
+fn normalize_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+fn is_file_url_allowed() -> bool {
+    if let Ok(raw) = env::var(ALLOW_FILE_URL_ENV) {
+        return matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        );
+    }
+    cfg!(test)
+}
+
+fn validate_download_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+        return Err("下载地址格式无效".into());
+    }
+
+    if ALLOWED_HTTPS_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return Ok(());
+    }
+
+    if is_file_url_allowed() && trimmed.starts_with("file://") {
+        return Ok(());
+    }
+
+    Err("不受信任的更新下载地址，已拒绝下载".into())
+}
+
+fn curl_download_to_file(url: &str, dest: &Path, max_time_secs: &str) -> Result<(), String> {
+    let dest_arg = dest
+        .to_str()
+        .ok_or_else(|| "下载目标路径包含无效 UTF-8 字符".to_string())?;
+    let output = Command::new("/usr/bin/curl")
+        .args([
+            "-fL",
+            "-sS",
+            "--max-time",
+            max_time_secs,
+            "-H",
+            "User-Agent: Share-File-MCP",
+            "-o",
+            dest_arg,
+            "--",
+            url.trim(),
+        ])
+        .output()
+        .map_err(|err| format!("调用 curl 下载失败: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("退出码 {:?}", output.status.code())
+        } else {
+            stderr
+        };
+        return Err(format!("下载更新安装包失败: {detail}"));
+    }
+
+    Ok(())
+}
+
+fn curl_fetch_text(url: &str, max_time_secs: &str) -> Result<String, String> {
+    let output = Command::new("/usr/bin/curl")
+        .args([
+            "-fL",
+            "-sS",
+            "--max-time",
+            max_time_secs,
+            "-H",
+            "User-Agent: Share-File-MCP",
+            "--",
+            url.trim(),
+        ])
+        .output()
+        .map_err(|err| format!("调用 curl 获取文本失败: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("退出码 {:?}", output.status.code())
+        } else {
+            stderr
+        };
+        return Err(detail);
+    }
+
+    String::from_utf8(output.stdout).map_err(|err| format!("响应内容不是有效 UTF-8 文本: {err}"))
+}
+
+fn find_expected_sha256(sums_text: &str, target_name: &str) -> Option<String> {
+    let normalized_target = target_name.replace(' ', ".");
+    let mut fallback_match: Option<String> = None;
+
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
+            continue;
+        };
+        let hex_part = &trimmed[..ws_idx];
+        if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+
+        let rest = trimmed[ws_idx..].trim_start();
+        let raw_name = rest.strip_prefix('*').unwrap_or(rest).trim();
+        let entry_name = PathBuf::from(raw_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw_name)
+            .to_string();
+
+        if entry_name == target_name {
+            return Some(hex_part.to_ascii_lowercase());
+        }
+        if fallback_match.is_none() && entry_name.replace(' ', ".") == normalized_target {
+            fallback_match = Some(hex_part.to_ascii_lowercase());
+        }
+    }
+
+    fallback_match
+}
+
+fn compute_file_sha256_hex(path: &Path) -> Result<String, std::io::Error> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+
+    loop {
+        let bytes_read = file.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..bytes_read]);
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest.iter() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PreIdentifier {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PreIdentifier {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            // SemVer 2.0.0 §11.4.3: Numeric identifiers always have lower precedence than non-numeric.
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdentifier {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<Vec<PreIdentifier>>,
+}
+
+impl SemVer {
+    fn parse(input: &str) -> Result<Self, String> {
+        let normalized = normalize_version(input);
+        if normalized.is_empty() {
+            return Err("版本号不能为空".into());
+        }
+
+        // Ignore build metadata (`+...`) per SemVer 2.0.0 §10.
+        let without_build = normalized
+            .split_once('+')
+            .map(|(ver, _)| ver)
+            .unwrap_or(&normalized);
+
+        let (core, pre_opt) = match without_build.split_once('-') {
+            Some((core, pre)) => {
+                if pre.is_empty() {
+                    return Err(format!("无效的预发布版本号: {input}"));
+                }
+                (core, Some(pre))
+            }
+            None => (without_build, None),
+        };
+
+        let mut parts = core.split('.');
+        let major_str = parts
+            .next()
+            .ok_or_else(|| format!("无效的版本号: {input}"))?;
+        let minor_str = parts
+            .next()
+            .ok_or_else(|| format!("无效的版本号: {input}"))?;
+        let patch_str = parts
+            .next()
+            .ok_or_else(|| format!("无效的版本号: {input}"))?;
+        if parts.next().is_some() {
+            return Err(format!("无效的版本号: {input}"));
+        }
+
+        let major: u64 = major_str
+            .parse()
+            .map_err(|_| format!("无效的主版本号: {input}"))?;
+        let minor: u64 = minor_str
+            .parse()
+            .map_err(|_| format!("无效的次版本号: {input}"))?;
+        let patch: u64 = patch_str
+            .parse()
+            .map_err(|_| format!("无效的修订版本号: {input}"))?;
+
+        let pre = match pre_opt {
+            Some(pre_str) => {
+                let mut ids = Vec::new();
+                for part in pre_str.split('.') {
+                    if part.is_empty() {
+                        return Err(format!("无效的预发布标识: {input}"));
+                    }
+                    if part.bytes().all(|b| b.is_ascii_digit()) {
+                        let num: u64 = part
+                            .parse()
+                            .map_err(|_| format!("无效的预发布数字标识: {input}"))?;
+                        ids.push(PreIdentifier::Numeric(num));
+                    } else if part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        ids.push(PreIdentifier::AlphaNumeric(part.to_string()));
+                    } else {
+                        return Err(format!("无效的预发布字符: {input}"));
+                    }
+                }
+                Some(ids)
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
+            Ordering::Equal => match (&self.pre, &other.pre) {
+                (None, None) => Ordering::Equal,
+                // Stable release has higher precedence than a pre-release of the same core version.
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            },
+            non_eq => non_eq,
+        }
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
