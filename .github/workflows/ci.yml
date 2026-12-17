@@ -48,3 +48,38 @@ jobs:
 
       - name: Run Rust test suite
         run: cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast -- --skip delete_file_moves_authorized_file_to_trash_and_it_can_be_restored
+
+  windows-verify:
+    name: Build, Clippy & Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend bundle
+        run: npm run build
+
+      - name: Run Clippy lints
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run Rust test suite
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast

@@ -14,7 +14,7 @@ use rmcp::{
 };
 use share_file_mcp_lib::{
     access_key::AccessKeyManager,
-    folders::AuthorizedDirectories,
+    folders::{AuthorizedDirectories, normalize_verbatim_path},
     mcp::{self, RemoteHostAllowlist},
     tunnel::{SelfHostedTunnelConfig, TunnelManager, TunnelStatus},
 };
@@ -72,7 +72,13 @@ async fn verify_remote_file_operations(
     let outcome = tokio::time::timeout(Duration::from_secs(180), async {
         let status = start_tunnel(&tunnel)?;
         let endpoint = status.endpoint.unwrap();
-        let probe = Command::new("/usr/bin/curl")
+        let curl_bin = if cfg!(windows) {
+            "curl.exe"
+        } else {
+            "/usr/bin/curl"
+        };
+        let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let probe = Command::new(curl_bin)
             .args([
                 "--connect-timeout",
                 "5",
@@ -80,7 +86,7 @@ async fn verify_remote_file_operations(
                 "10",
                 "-sS",
                 "-o",
-                "/dev/null",
+                null_sink,
                 "-w",
                 "%{http_code}",
                 "-H",
@@ -122,9 +128,11 @@ async fn verify_remote_file_operations(
         if !tools.iter().any(|tool| tool.name == "search_files") {
             return Err("remote MCP server did not expose search_files".into());
         }
-        let folder_path = shared_folder
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
+        let folder_path = normalize_verbatim_path(
+            shared_folder
+                .canonicalize()
+                .map_err(|error| error.to_string())?,
+        );
         let listing = client
             .call_tool(
                 CallToolRequestParams::new("list_directory").with_arguments(
@@ -225,20 +233,25 @@ async fn verify_remote_file_operations(
         if created_file.exists() {
             return Err("remote delete_file left the file in its original location".into());
         }
-        let restore = Command::new("/usr/bin/swift")
-            .args([
-                "-e",
-                "import Foundation; let fm = FileManager.default; let original = URL(fileURLWithPath: CommandLine.arguments[1]); let trash = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(\".Trash\"); let item = try fm.contentsOfDirectory(at: trash, includingPropertiesForKeys: nil).first { $0.lastPathComponent == original.lastPathComponent }; guard let item else { fatalError(\"file not found in Trash\") }; try fm.moveItem(at: item, to: original)",
-                created_path.as_str(),
-            ])
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !restore.status.success() {
-            return Err(format!(
-                "could not restore test file from Trash: {}",
-                String::from_utf8_lossy(&restore.stderr)
-            ));
+        #[cfg(target_os = "macos")]
+        {
+            let restore = Command::new("/usr/bin/swift")
+                .args([
+                    "-e",
+                    "import Foundation; let fm = FileManager.default; let original = URL(fileURLWithPath: CommandLine.arguments[1]); let trash = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(\".Trash\"); let item = try fm.contentsOfDirectory(at: trash, includingPropertiesForKeys: nil).first { $0.lastPathComponent == original.lastPathComponent }; guard let item else { fatalError(\"file not found in Trash\") }; try fm.moveItem(at: item, to: original)",
+                    created_path.as_str(),
+                ])
+                .output()
+                .map_err(|error| error.to_string())?;
+            if !restore.status.success() {
+                return Err(format!(
+                    "could not restore test file from Trash: {}",
+                    String::from_utf8_lossy(&restore.stderr)
+                ));
+            }
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = &created_path;
         let next_key = access_key.rotate().map_err(|error| error.to_string())?;
         let old_key_result = client
             .call_tool(

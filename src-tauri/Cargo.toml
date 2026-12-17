@@ -1,7 +1,7 @@
 [package]
 name = "share-file-mcp"
-version = "0.1.2"
-description = "macOS menu-bar MCP server for sharing authorized local folders with cloud AI"
+version = "0.2.0"
+description = "Cross-platform menu-bar / system-tray MCP server for sharing authorized local folders with cloud AI"
 authors = ["Share File MCP"]
 edition = "2024"
 
@@ -21,7 +21,6 @@ tauri-build = { version = "2", features = [] }
 axum = "0.8"
 base64 = "0.22"
 cap-std = "=4.0.3"
-keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"] }
 rand = "0.9"
 subtle = "2.6"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
@@ -37,6 +36,15 @@ schemars = "1.2"
 rfd = { version = "0.18", default-features = false }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tokio-util = "0.7"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["sync-secret-service"] }
 
 [dev-dependencies]
 rmcp = { version = "=3.15.0", default-features = false, features = ["client", "reqwest", "transport-streamable-http-client-reqwest"] }

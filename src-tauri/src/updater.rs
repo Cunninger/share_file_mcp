@@ -1,6 +1,7 @@
 use std::{
     cmp::Ordering,
     env,
+    ffi::OsStr,
     fs,
     io::Read,
     net::Ipv6Addr,
@@ -141,7 +142,8 @@ pub fn check_for_update_with_api_url(
     };
     let release_notes = release.body.unwrap_or_default();
 
-    let selected_dmg = select_dmg_asset_for_arch(&release.assets, current_target_arch());
+    let selected_asset =
+        select_installer_asset(&release.assets, env::consts::OS, current_target_arch());
     let sha256_url = release
         .assets
         .iter()
@@ -154,8 +156,8 @@ pub fn check_for_update_with_api_url(
         has_update,
         release_url,
         release_notes,
-        asset_name: selected_dmg.map(|asset| asset.name.clone()),
-        asset_url: selected_dmg.map(|asset| asset.browser_download_url.clone()),
+        asset_name: selected_asset.map(|asset| asset.name.clone()),
+        asset_url: selected_asset.map(|asset| asset.browser_download_url.clone()),
         sha256_url,
     })
 }
@@ -167,7 +169,7 @@ pub fn download_update(
     downloads_dir: &Path,
     reveal_in_finder: bool,
 ) -> Result<UpdateDownloadResult, String> {
-    let safe_name = sanitize_dmg_asset_name(asset_name)?;
+    let safe_name = sanitize_installer_asset_name(asset_name)?;
     validate_download_url(asset_url)?;
     if let Some(sums_url) = sha256_url {
         validate_download_url(sums_url)?;
@@ -229,10 +231,19 @@ pub fn download_update(
     }
 
     if reveal_in_finder {
-        let _ = Command::new("/usr/bin/open")
-            .arg("-R")
-            .arg(&dest_path)
-            .status();
+        #[cfg(target_os = "macos")]
+        {
+            let _ = hidden_command("/usr/bin/open")
+                .arg("-R")
+                .arg(&dest_path)
+                .status();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = hidden_command("explorer.exe")
+                .arg(format!("/select,{}", dest_path.display()))
+                .status();
+        }
     }
 
     Ok(UpdateDownloadResult {
@@ -313,6 +324,166 @@ pub fn sanitize_dmg_asset_name(asset_name: &str) -> Result<String, String> {
     }
 
     Ok(stripped.to_string())
+}
+
+pub fn select_installer_asset<'a>(
+    assets: &'a [GithubReleaseAsset],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<&'a GithubReleaseAsset> {
+    if target_os.eq_ignore_ascii_case("macos") {
+        return select_dmg_asset_for_arch(assets, target_arch);
+    }
+
+    if !target_os.eq_ignore_ascii_case("windows") {
+        return None;
+    }
+
+    let win_assets: Vec<&GithubReleaseAsset> = assets
+        .iter()
+        .filter(|asset| {
+            let lower = asset.name.to_ascii_lowercase();
+            lower.ends_with(".exe") || lower.ends_with(".msi")
+        })
+        .collect();
+
+    if win_assets.is_empty() {
+        return None;
+    }
+
+    let (preferred_markers, opposite_markers): (&[&str], &[&str]) = match target_arch {
+        "aarch64" => (&["aarch64", "arm64"], &["x86_64", "x64", "amd64"]),
+        "x86_64" => (&["x86_64", "x64", "amd64"], &["aarch64", "arm64"]),
+        _ => (&[], &[]),
+    };
+    let is_setup_exe = |lower: &str| {
+        lower.ends_with("-setup.exe")
+            || lower.ends_with("_setup.exe")
+            || lower.ends_with("setup.exe")
+    };
+
+    if !preferred_markers.is_empty() {
+        if let Some(found) = win_assets.iter().copied().find(|asset| {
+            let lower = asset.name.to_ascii_lowercase();
+            is_setup_exe(&lower) && preferred_markers.iter().any(|m| lower.contains(m))
+        }) {
+            return Some(found);
+        }
+        if let Some(found) = win_assets.iter().copied().find(|asset| {
+            let lower = asset.name.to_ascii_lowercase();
+            preferred_markers.iter().any(|m| lower.contains(m))
+        }) {
+            return Some(found);
+        }
+    }
+
+    if let Some(found) = win_assets.iter().copied().find(|asset| {
+        let lower = asset.name.to_ascii_lowercase();
+        is_setup_exe(&lower) && !opposite_markers.iter().any(|m| lower.contains(m))
+    }) {
+        return Some(found);
+    }
+
+    if let Some(found) = win_assets.iter().copied().find(|asset| {
+        let lower = asset.name.to_ascii_lowercase();
+        !opposite_markers.iter().any(|m| lower.contains(m))
+    }) {
+        return Some(found);
+    }
+
+    win_assets.into_iter().next()
+}
+
+pub fn sanitize_installer_asset_name(asset_name: &str) -> Result<String, String> {
+    let trimmed = asset_name.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains("..") {
+        return Err("无效的安装包文件名".into());
+    }
+
+    let stripped = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    let lower = stripped.to_ascii_lowercase();
+    let valid_ext = [".dmg", ".exe", ".msi"]
+        .into_iter()
+        .find(|ext| lower.ends_with(ext));
+
+    let Some(ext) = valid_ext else {
+        return Err("安装包文件名必须为有效的 .dmg、.exe 或 .msi 文件".into());
+    };
+
+    if stripped.is_empty()
+        || stripped == "."
+        || stripped == ".."
+        || stripped.starts_with('.')
+        || stripped.len() <= ext.len()
+    {
+        return Err("安装包文件名无效".into());
+    }
+
+    Ok(stripped.to_string())
+}
+
+pub(crate) fn hidden_command(program: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+#[cfg(windows)]
+fn resolve_windows_system_binary(relative_segments: &[&str], fallback: &str) -> PathBuf {
+    if let Some(system_root) = env::var_os("SystemRoot").or_else(|| env::var_os("WINDIR")) {
+        let mut candidate = PathBuf::from(system_root);
+        for segment in relative_segments {
+            candidate.push(segment);
+        }
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(fallback)
+}
+
+pub(crate) fn curl_program() -> PathBuf {
+    #[cfg(windows)]
+    {
+        resolve_windows_system_binary(&["System32", "curl.exe"], "curl.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/usr/bin/curl")
+    }
+}
+
+pub(crate) fn ssh_program() -> PathBuf {
+    #[cfg(windows)]
+    {
+        resolve_windows_system_binary(&["System32", "OpenSSH", "ssh.exe"], "ssh.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/usr/bin/ssh")
+    }
+}
+
+pub(crate) fn tar_program() -> PathBuf {
+    #[cfg(windows)]
+    {
+        resolve_windows_system_binary(&["System32", "tar.exe"], "tar.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/usr/bin/tar")
+    }
 }
 
 fn current_target_arch() -> &'static str {
@@ -402,7 +573,7 @@ pub(crate) fn effective_outbound_proxy() -> Option<String> {
             return Some(proxy);
         }
     }
-    detect_macos_system_proxy()
+    detect_system_proxy()
 }
 
 pub(crate) fn has_explicit_proxy_env() -> bool {
@@ -413,14 +584,14 @@ pub(crate) fn has_explicit_proxy_env() -> bool {
     })
 }
 
-pub(crate) fn detect_macos_system_proxy() -> Option<String> {
+pub(crate) fn detect_system_proxy() -> Option<String> {
     if has_explicit_proxy_env() {
         return None;
     }
 
     #[cfg(target_os = "macos")]
     {
-        let output = Command::new("/usr/sbin/scutil")
+        let output = hidden_command("/usr/sbin/scutil")
             .arg("--proxy")
             .stdin(Stdio::null())
             .output()
@@ -432,17 +603,39 @@ pub(crate) fn detect_macos_system_proxy() -> Option<String> {
         parse_scutil_proxy_output(text)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let output = hidden_command("reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        parse_windows_reg_proxy_output(&text)
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         None
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn detect_macos_system_proxy() -> Option<String> {
+    detect_system_proxy()
 }
 
 pub(crate) fn system_proxy_for_url(url: &str) -> Option<String> {
     if !should_use_system_proxy_for_url(url) {
         return None;
     }
-    detect_macos_system_proxy()
+    detect_system_proxy()
 }
 
 pub(crate) fn should_use_system_proxy_for_url(url: &str) -> bool {
@@ -531,6 +724,126 @@ pub(crate) fn parse_scutil_proxy_output(output: &str) -> Option<String> {
     None
 }
 
+pub fn parse_windows_reg_proxy_output(output: &str) -> Option<String> {
+    let mut proxy_enable: Option<&str> = None;
+    let mut proxy_server: Option<&str> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(ws1) = trimmed.find(char::is_whitespace) else {
+            continue;
+        };
+        let name = &trimmed[..ws1];
+        let after_name = trimmed[ws1..].trim_start();
+        let Some(ws2) = after_name.find(char::is_whitespace) else {
+            continue;
+        };
+        let reg_type = &after_name[..ws2];
+        let value = after_name[ws2..].trim();
+
+        if name.eq_ignore_ascii_case("ProxyEnable") && reg_type.eq_ignore_ascii_case("REG_DWORD") {
+            proxy_enable = Some(value);
+        } else if name.eq_ignore_ascii_case("ProxyServer")
+            && reg_type.eq_ignore_ascii_case("REG_SZ")
+        {
+            proxy_server = Some(value);
+        }
+    }
+
+    let is_enabled = proxy_enable.is_some_and(|val| {
+        if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok() == Some(1)
+        } else {
+            val.parse::<u32>().ok() == Some(1)
+        }
+    });
+    if !is_enabled {
+        return None;
+    }
+
+    let raw_server = proxy_server?.trim();
+    if raw_server.is_empty() {
+        return None;
+    }
+
+    if raw_server.contains('=') || raw_server.contains(';') {
+        let mut https_target: Option<&str> = None;
+        let mut http_target: Option<&str> = None;
+        let mut socks_target: Option<&str> = None;
+
+        for part in raw_server.split(';') {
+            let entry = part.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((proto, target)) = entry.split_once('=') else {
+                continue;
+            };
+            match proto.trim().to_ascii_lowercase().as_str() {
+                "https" => https_target = Some(target.trim()),
+                "http" => http_target = Some(target.trim()),
+                "socks" | "socks5" | "socks5h" => socks_target = Some(target.trim()),
+                _ => {}
+            }
+        }
+
+        if let Some(target) = https_target
+            && let Some(url) = parse_windows_proxy_endpoint(target, "http")
+        {
+            return Some(url);
+        }
+        if let Some(target) = http_target
+            && let Some(url) = parse_windows_proxy_endpoint(target, "http")
+        {
+            return Some(url);
+        }
+        if let Some(target) = socks_target
+            && let Some(url) = parse_windows_proxy_endpoint(target, "socks5h")
+        {
+            return Some(url);
+        }
+        return None;
+    }
+
+    parse_windows_proxy_endpoint(raw_server, "http")
+}
+
+fn parse_windows_proxy_endpoint(raw: &str, default_scheme: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (scheme, host_port) = if let Some((raw_scheme, rest)) = trimmed.split_once("://") {
+        let normalized_scheme = match raw_scheme.to_ascii_lowercase().as_str() {
+            "http" => "http",
+            "https" => "https",
+            "socks" | "socks5" | "socks5h" => "socks5h",
+            _ => return None,
+        };
+        (normalized_scheme, rest.trim_end_matches('/'))
+    } else {
+        (default_scheme, trimmed.trim_end_matches('/'))
+    };
+
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (ipv6_inner, after_bracket) = rest.split_once(']')?;
+        let port_str = after_bracket.strip_prefix(':')?;
+        (format!("[{ipv6_inner}]"), port_str)
+    } else {
+        let (h, p) = host_port.rsplit_once(':')?;
+        if h.contains(':') {
+            return None;
+        }
+        (h.to_string(), p)
+    };
+
+    format_validated_proxy_url(scheme, Some(&host), Some(port))
+}
+
 fn format_validated_proxy_url(
     scheme: &str,
     raw_host: Option<&str>,
@@ -567,7 +880,7 @@ fn format_validated_proxy_url(
 
 fn fetch_update_api_response(api_url: &str) -> Result<Output, String> {
     let run_attempt = |proxy: Option<&str>| -> Result<Output, String> {
-        let mut cmd = Command::new("/usr/bin/curl");
+        let mut cmd = hidden_command(curl_program());
         cmd.arg("--disable");
         if let Some(proxy_url) = proxy {
             cmd.args([
@@ -629,7 +942,7 @@ fn curl_download_to_file(url: &str, dest: &Path, max_time_secs: &str) -> Result<
     let trimmed_url = url.trim();
 
     let run_attempt = |proxy: Option<&str>| -> Result<Output, String> {
-        let mut cmd = Command::new("/usr/bin/curl");
+        let mut cmd = hidden_command(curl_program());
         cmd.arg("--disable");
         if let Some(proxy_url) = proxy {
             cmd.args([
@@ -687,7 +1000,7 @@ fn curl_download_to_file(url: &str, dest: &Path, max_time_secs: &str) -> Result<
 fn curl_fetch_text(url: &str, max_time_secs: &str) -> Result<String, String> {
     let trimmed_url = url.trim();
     let run_attempt = |proxy: Option<&str>| -> Result<Output, String> {
-        let mut cmd = Command::new("/usr/bin/curl");
+        let mut cmd = hidden_command(curl_program());
         cmd.arg("--disable");
         if let Some(proxy_url) = proxy {
             cmd.args([

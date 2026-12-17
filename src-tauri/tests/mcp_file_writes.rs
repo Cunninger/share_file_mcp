@@ -10,7 +10,11 @@ use rmcp::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use share_file_mcp_lib::{access_key::AccessKeyState, folders::AuthorizedDirectories, mcp};
+use share_file_mcp_lib::{
+    access_key::AccessKeyState,
+    folders::{AuthorizedDirectories, normalize_verbatim_path},
+    mcp,
+};
 
 #[tokio::test]
 async fn file_tools_create_and_modify_only_authorized_files() {
@@ -31,7 +35,7 @@ async fn file_tools_create_and_modify_only_authorized_files() {
     let authorized_directories =
         AuthorizedDirectories::load(test_root.join("settings.json")).unwrap();
     authorized_directories.add(&authorized_folder).unwrap();
-    let authorized_folder = authorized_folder.canonicalize().unwrap();
+    let authorized_folder = normalize_verbatim_path(authorized_folder.canonicalize().unwrap());
     let outside_file = outside_folder.join("outside.txt");
 
     let server = mcp::start(
@@ -135,9 +139,9 @@ async fn edit_mkdir_copy_move_and_read_only_mode_guard_all_mutating_tools() {
     fs::create_dir_all(&root_b).unwrap();
     fs::create_dir_all(&outside_folder).unwrap();
 
-    let canonical_a = root_a.canonicalize().unwrap();
-    let canonical_b = root_b.canonicalize().unwrap();
-    let outside_folder = outside_folder.canonicalize().unwrap();
+    let canonical_a = normalize_verbatim_path(root_a.canonicalize().unwrap());
+    let canonical_b = normalize_verbatim_path(root_b.canonicalize().unwrap());
+    let outside_folder = normalize_verbatim_path(outside_folder.canonicalize().unwrap());
 
     // Legacy settings.json without `read_only` field must load cleanly with read_only = false.
     let settings_path = test_root.join("settings.json");
@@ -280,7 +284,7 @@ async fn edit_mkdir_copy_move_and_read_only_mode_guard_all_mutating_tools() {
     );
 
     // 2. create_directory creates nested directories and blocks escapes.
-    let nested_dir = canonical_a.join("docs/2026/q4");
+    let nested_dir = canonical_a.join("docs").join("2026").join("q4");
     client
         .call_tool(
             CallToolRequestParams::new("create_directory").with_arguments(
@@ -394,7 +398,7 @@ async fn edit_mkdir_copy_move_and_read_only_mode_guard_all_mutating_tools() {
         .unwrap();
     assert!(!canonical_a.join("docs").exists());
     assert_eq!(
-        fs::read_to_string(moved_dir.join("2026/q4/child.txt")).unwrap(),
+        fs::read_to_string(moved_dir.join("2026").join("q4").join("child.txt")).unwrap(),
         "inside dir"
     );
 

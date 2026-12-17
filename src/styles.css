@@ -50,8 +50,8 @@
   --radius-pill: 999px;
 
   /* === 7. Typography & Motion === */
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
-  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, Menlo, monospace;
   --ease-hover: 120ms cubic-bezier(0.2, 0, 0, 1);
   --ease-sheet: 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }

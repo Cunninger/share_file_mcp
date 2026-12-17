@@ -15,7 +15,7 @@ use std::{
 
 use share_file_mcp_lib::{
     access_key::{AccessKeyManager, AccessKeyState},
-    folders::AuthorizedDirectories,
+    folders::{AuthorizedDirectories, normalize_verbatim_path},
     mcp::{self, RemoteHostAllowlist},
     oauth::OAuthManager,
 };
@@ -160,7 +160,7 @@ async fn zero_auth_secret_key_query_url_supports_mcp_rotation_and_redacted_logs(
         StreamableHttpClientTransportConfig::with_uri(secret_url.clone()),
     );
     let client = ClientConfig::default().serve(transport).await.unwrap();
-    let canonical_folder = shared_folder.canonicalize().unwrap();
+    let canonical_folder = normalize_verbatim_path(shared_folder.canonicalize().unwrap());
     let read_result = client
         .call_tool(
             CallToolRequestParams::new("read_file").with_arguments(

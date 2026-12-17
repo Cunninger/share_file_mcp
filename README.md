@@ -5,13 +5,13 @@
 <h1 align="center">Share File MCP</h1>
 
 <p align="center">
-  <strong>轻量、克制的 macOS 菜单栏文件 MCP 服务 —— 让 ChatGPT、Gemini、Claude 安全读写你明确授权的本机文件夹。</strong>
+  <strong>轻量、克制的 macOS 菜单栏 / Windows 系统托盘文件 MCP 服务 —— 让 ChatGPT、Gemini、Claude 安全读写你明确授权的本机文件夹。</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Cunninger/share_file_mcp/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.1-262523?style=flat-square" alt="Latest Release v0.1.1" /></a>
-  <img src="https://img.shields.io/badge/Platform-macOS%20arm64%20%C2%B7%20x64-52504B?style=flat-square" alt="Platform macOS arm64 · x64" />
-  <img src="https://img.shields.io/badge/Size-~3.8%20MB-2E9E62?style=flat-square" alt="Installer Size ~3.8 MB" />
+  <a href="https://github.com/Cunninger/share_file_mcp/releases/latest"><img src="https://img.shields.io/badge/Release-v0.2.0-262523?style=flat-square" alt="Latest Release v0.2.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-macOS%20%C2%B7%20Windows-52504B?style=flat-square" alt="Platform macOS · Windows" />
+  <img src="https://img.shields.io/badge/Size-~3.5%20MB-2E9E62?style=flat-square" alt="Installer Size ~3.5 MB" />
   <img src="https://img.shields.io/badge/Stack-Tauri%20v2%20%C2%B7%20Rust-7C7972?style=flat-square" alt="Stack Tauri v2 · Rust" />
   <a href="https://github.com/Cunninger/share_file_mcp/actions/workflows/ci.yml"><img src="https://github.com/Cunninger/share_file_mcp/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
 </p>
@@ -36,23 +36,25 @@
 
 ## 核心特性
 
-- **目录级句柄沙箱**：基于 `cap-std` 目录句柄限定访问根目录，从底层拦截 `..` 路径穿越与符号链接越界；文件删除统一移入 macOS 废纸篓以便恢复；支持一键开启**只读保护模式**（主窗口与顶部菜单栏实时同步）。
+- **目录级句柄沙箱**：基于 `cap-std` 目录句柄限定访问根目录，从底层拦截 `..` 路径穿越与符号链接越界；文件删除统一移入系统废纸篓 / 回收站以便恢复；支持一键开启**只读保护模式**（主窗口与菜单栏/托盘实时同步）。
 - **云端 AI 双模式接入**：既支持一键复制 `?secret-key=` 免密链接在 ChatGPT（`No Auth`）或 Gemini 中直接连通，也内置标准 **OAuth 2.1 + PKCE** 动态客户端注册与浏览器授权确认页，适配 Gemini、ChatGPT、Claude 并支持按客户端独立撤销会话。
-- **四种公网通道与自动重连**：无需配置路由器端口映射。应用内置 `cloudflared` 清华 TUNA 国内镜像高速下载与 SHA-256 校验（免 Homebrew），提供 **Cloudflare 临时隧道**、**Cloudflare 固定域名**、**`localhost.run` 托管通道**与**自备 SSH + Caddy 服务器**；Mac 合盖休眠唤醒或网络波动断线后按指数退避（`2s → 30s`）自动恢复连接。
-- **原生轻量常驻**：安装包约 `3.8 MB`，适配亮/暗双色外观。支持登录静默自启、关闭窗口自动隐藏 Dock 图标的**纯菜单栏模式**，以及应用内版本检查与安装包 `SHA256SUMS.txt` 校验更新。
+- **四种公网通道与自动重连**：无需配置路由器端口映射。应用内置 `cloudflared` 自动下载与 SHA-256 校验（macOS 优先走清华 TUNA 国内镜像，Windows 自动感知系统代理并回退直连），提供 **Cloudflare 临时隧道**、**Cloudflare 固定域名**、**`localhost.run` 托管通道**与**自备 SSH + Caddy 服务器**；休眠唤醒或网络波动断线后按指数退避（`2s → 30s`）自动恢复连接。
+- **原生轻量常驻**：安装包约 `3.5 MB`，适配亮/暗双色外观。支持登录静默自启、关闭窗口自动隐藏 Dock / 任务栏图标的**纯菜单栏 / 纯托盘驻留模式**，以及应用内版本检查与安装包 `SHA256SUMS.txt` 校验更新。
 
 ## 下载安装
 
-| 适用机型 | 安装包架构 | 体积 | 下载地址 |
+| 适用系统 | 安装包架构 | 体积 | 下载地址 |
 | :--- | :--- | :--- | :--- |
-| **macOS Apple Silicon**（`M1` – `M4`） | `aarch64` (`.dmg`) | `3.74 MB` | [前往 GitHub Releases 下载最新版](https://github.com/Cunninger/share_file_mcp/releases/latest) |
-| **macOS Intel** | `x86_64` (`.dmg`) | `4.13 MB` | [前往 GitHub Releases 下载最新版](https://github.com/Cunninger/share_file_mcp/releases/latest) |
+| **macOS Apple Silicon**（`M1` – `M4`） | `aarch64` (`.dmg`) | `~3.8 MB` | [前往 GitHub Releases 下载最新版](https://github.com/Cunninger/share_file_mcp/releases/latest) |
+| **macOS Intel** | `x86_64` (`.dmg`) | `~4.1 MB` | [前往 GitHub Releases 下载最新版](https://github.com/Cunninger/share_file_mcp/releases/latest) |
+| **Windows 10 / 11**（64-bit） | `x64` (`*-setup.exe`) | `~3.5 MB` | [前往 GitHub Releases 下载最新版](https://github.com/Cunninger/share_file_mcp/releases/latest) |
 
-> **首次启动提示**：开源构建默认采用本机临时签名（Ad-hoc Signing），未附带 Apple 付费开发者公证。将应用拖入 `/Applications` 后，如遇 macOS 提示“无法打开”或“已损坏”，在终端执行一次以下命令清除下载隔离属性即可正常打开：
->
-> ```sh
-> xattr -cr "/Applications/Share File MCP.app"
-> ```
+> **首次启动提示**：开源构建未附带商业代码签名证书。
+> - **macOS**：将应用拖入 `/Applications` 后，如遇提示“无法打开”或“已损坏”，在终端执行一次以下命令清除下载隔离属性即可正常打开：
+>   ```sh
+>   xattr -cr "/Applications/Share File MCP.app"
+>   ```
+> - **Windows**：双击运行 `*-setup.exe` 时若弹出 SmartScreen“Windows 已保护你的电脑”提示，点击 **更多信息 → 仍要运行** 即可完成安装。
 
 ## 三步接入云端 AI
 
@@ -125,7 +127,7 @@
 | `create_directory` | 在已授权目录内递归创建子目录 | 否 |
 | `copy_file` | 在已授权目录间复制普通文件（目标已存在时不覆盖） | 否 |
 | `move_path` | 在已授权目录内重命名或移动文件与文件夹（不覆盖已有目标） | 否 |
-| `delete_file` | 将已授权目录内的文件移入 macOS 废纸篓（可从废纸篓恢复） | 否 |
+| `delete_file` | 将已授权目录内的文件移入系统废纸篓 / 回收站（可恢复） | 否 |
 
 ## 自备服务器
 
@@ -152,7 +154,7 @@ mcp.example.com {
 
 ## 本地构建
 
-环境要求：macOS、Node.js（`>= 20`）、Rust 稳定版工具链与 Xcode Command Line Tools。
+环境要求：macOS 或 Windows 10/11、Node.js（`>= 20`）、Rust 稳定版工具链（macOS 需 Xcode Command Line Tools，Windows 需 Visual Studio C++ Build Tools 与 WebView2）。
 
 ```sh
 # 安装前端依赖并启动开发热重载窗口

@@ -11,7 +11,10 @@ use rmcp::{
     },
 };
 use share_file_mcp_lib::{
-    access_key::AccessKeyState, folders::AuthorizedDirectories, mcp, oauth::OAuthManager,
+    access_key::AccessKeyState,
+    folders::{AuthorizedDirectories, normalize_verbatim_path},
+    mcp,
+    oauth::OAuthManager,
 };
 
 #[tokio::test]
@@ -44,8 +47,8 @@ async fn file_tools_list_read_and_search_only_authorized_filenames() {
     let settings_path = test_root.join("settings.json");
     let authorized_directories = AuthorizedDirectories::load(settings_path).unwrap();
     authorized_directories.add(&authorized_folder).unwrap();
-    let authorized_folder = authorized_folder.canonicalize().unwrap();
-    let outside_file = outside_file.canonicalize().unwrap();
+    let authorized_folder = normalize_verbatim_path(authorized_folder.canonicalize().unwrap());
+    let outside_file = normalize_verbatim_path(outside_file.canonicalize().unwrap());
 
     let server = mcp::start(
         AccessKeyState::new("test-access-key".to_string()),
@@ -105,7 +108,7 @@ async fn file_tools_list_read_and_search_only_authorized_filenames() {
         .call_tool(
             CallToolRequestParams::new("read_file").with_arguments(
                 serde_json::json!({
-                    "path": authorized_folder.join("nested/Target-Note.md").display().to_string()
+                    "path": authorized_folder.join("nested").join("Target-Note.md").display().to_string()
                 })
                 .as_object()
                 .unwrap()
@@ -133,7 +136,8 @@ async fn file_tools_list_read_and_search_only_authorized_filenames() {
         search_results,
         vec![
             authorized_folder
-                .join("nested/Target-Note.md")
+                .join("nested")
+                .join("Target-Note.md")
                 .display()
                 .to_string()
         ]
@@ -219,9 +223,9 @@ async fn rich_read_list_and_grep_tools_support_depth_metadata_ranges_caps_and_bo
         AuthorizedDirectories::load(test_root.join("settings.json")).unwrap();
     authorized_directories.add(&root_a).unwrap();
     authorized_directories.add(&root_b).unwrap();
-    let root_a = root_a.canonicalize().unwrap();
-    let root_b = root_b.canonicalize().unwrap();
-    let private_dir = private_dir.canonicalize().unwrap();
+    let root_a = normalize_verbatim_path(root_a.canonicalize().unwrap());
+    let root_b = normalize_verbatim_path(root_b.canonicalize().unwrap());
+    let private_dir = normalize_verbatim_path(private_dir.canonicalize().unwrap());
 
     let server = mcp::start(
         AccessKeyState::new("test-access-key".to_string()),

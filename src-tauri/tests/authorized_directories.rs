@@ -3,7 +3,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use share_file_mcp_lib::folders::AuthorizedDirectories;
+use share_file_mcp_lib::folders::{
+    AuthorizedDirectories, normalize_verbatim_path, strip_windows_verbatim_prefix_str,
+};
 
 #[test]
 fn authorized_directories_remain_available_after_reload() {
@@ -18,7 +20,7 @@ fn authorized_directories_remain_available_after_reload() {
     let authorized_folder = test_root.join("shared");
     let settings_path = test_root.join("settings.json");
     fs::create_dir_all(&authorized_folder).unwrap();
-    let canonical_folder = authorized_folder.canonicalize().unwrap();
+    let canonical_folder = normalize_verbatim_path(authorized_folder.canonicalize().unwrap());
     fs::write(authorized_folder.join("sample.txt"), "persisted access").unwrap();
 
     let settings = AuthorizedDirectories::load(settings_path.clone()).unwrap();
@@ -35,6 +37,35 @@ fn authorized_directories_remain_available_after_reload() {
     );
 
     fs::remove_dir_all(test_root).unwrap();
+}
+
+#[test]
+fn strip_windows_verbatim_prefix_handles_drive_and_unc_paths() {
+    assert_eq!(
+        strip_windows_verbatim_prefix_str(r"\\?\C:\Users\Alice\Documents\Specs").as_deref(),
+        Some(r"C:\Users\Alice\Documents\Specs")
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix_str(r"\\?\d:\Projects\share_file_mcp").as_deref(),
+        Some(r"d:\Projects\share_file_mcp")
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix_str(r"\\?\UNC\fileserver\team\notes").as_deref(),
+        Some(r"\\fileserver\team\notes")
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix_str(r"\\?\unc\nas\public").as_deref(),
+        Some(r"\\nas\public")
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix_str(r"C:\Users\Alice\Documents"),
+        None
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix_str("/Users/kingston/Documents"),
+        None
+    );
+    assert_eq!(strip_windows_verbatim_prefix_str(r"\\?\Volume{guid}\"), None);
 }
 
 #[cfg(unix)]

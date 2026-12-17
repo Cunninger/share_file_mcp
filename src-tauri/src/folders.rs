@@ -11,7 +11,63 @@ use cap_std::{
     fs::{Dir, File, OpenOptions},
 };
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use trash::macos::TrashContextExtMacos;
+
+/// Strips Windows extended-length verbatim prefixes (`\\?\C:\...` -> `C:\...` and
+/// `\\?\UNC\server\share...` -> `\\server\share...`) from a string slice.
+/// Exposed across platforms so path normalization rules are unit-tested everywhere.
+pub fn strip_windows_verbatim_prefix_str(raw: &str) -> Option<String> {
+    if raw.len() > r"\\?\UNC\".len() && raw[..r"\\?\UNC\".len()].eq_ignore_ascii_case(r"\\?\UNC\") {
+        let rest = &raw[r"\\?\UNC\".len()..];
+        if !rest.is_empty() {
+            return Some(format!(r"\\{rest}"));
+        }
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+        {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+/// Normalizes a canonicalized `PathBuf` by stripping the Windows `\\?\` verbatim prefix
+/// so stored and displayed folder paths match standard Windows paths (`C:\Users\...`).
+pub fn normalize_verbatim_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        normalize_windows_lookup_path(&path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_lookup_path(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let stripped = strip_windows_verbatim_prefix_str(raw).unwrap_or_else(|| raw.to_string());
+    let mut normalized = stripped.replace('/', "\\");
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+    {
+        let upper = (bytes[0] as char).to_ascii_uppercase();
+        normalized.replace_range(0..1, &upper.to_string());
+    }
+    PathBuf::from(normalized)
+}
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct SettingsFile {
@@ -29,13 +85,18 @@ pub struct AuthorizedDirectories {
 impl AuthorizedDirectories {
     pub fn load(settings_path: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(settings_path.parent().unwrap())?;
-        let settings = match fs::read(&settings_path) {
+        let mut settings = match fs::read(&settings_path) {
             Ok(contents) => {
                 serde_json::from_slice::<SettingsFile>(&contents).map_err(io::Error::other)?
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => SettingsFile::default(),
             Err(error) => return Err(error),
         };
+        settings.authorized_directories = settings
+            .authorized_directories
+            .into_iter()
+            .map(normalize_verbatim_path)
+            .collect();
 
         Ok(Self {
             settings_path,
@@ -67,7 +128,7 @@ impl AuthorizedDirectories {
     }
 
     pub fn add(&self, path: &Path) -> io::Result<Vec<String>> {
-        let path = path.canonicalize()?;
+        let path = normalize_verbatim_path(path.canonicalize()?);
         if !path.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
@@ -98,9 +159,20 @@ impl AuthorizedDirectories {
     pub fn remove(&self, path: &str) -> io::Result<Vec<String>> {
         let mut settings = self.settings.lock().unwrap();
         let mut updated = settings.clone();
-        updated
-            .authorized_directories
-            .retain(|folder| folder != Path::new(path));
+        #[cfg(windows)]
+        let target_path = normalize_windows_lookup_path(Path::new(path));
+        #[cfg(not(windows))]
+        let target_path = PathBuf::from(path);
+        updated.authorized_directories.retain(|folder| {
+            #[cfg(windows)]
+            {
+                normalize_windows_lookup_path(folder) != target_path
+            }
+            #[cfg(not(windows))]
+            {
+                folder != &target_path
+            }
+        });
         self.save(&updated)?;
         *settings = updated;
         Ok(settings
@@ -283,11 +355,17 @@ impl AuthorizedDirectories {
             ));
         }
         let absolute_parent = root_path.join(root.canonicalize(parent_path)?);
-        let mut trash_context = trash::TrashContext::new();
-        trash_context.set_delete_method(trash::macos::DeleteMethod::NsFileManager);
-        trash_context
-            .delete(absolute_parent.join(file_name))
-            .map_err(io::Error::other)
+        let target_file = absolute_parent.join(file_name);
+        #[cfg(target_os = "macos")]
+        {
+            let mut trash_context = trash::TrashContext::new();
+            trash_context.set_delete_method(trash::macos::DeleteMethod::NsFileManager);
+            trash_context.delete(target_file).map_err(io::Error::other)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            trash::delete(target_file).map_err(io::Error::other)
+        }
     }
 
     fn save(&self, settings: &SettingsFile) -> io::Result<()> {
@@ -298,6 +376,11 @@ impl AuthorizedDirectories {
     }
 
     fn open_root_for(&self, path: &Path) -> io::Result<(PathBuf, Dir, PathBuf)> {
+        #[cfg(windows)]
+        let normalized_input = normalize_windows_lookup_path(path);
+        #[cfg(windows)]
+        let path = normalized_input.as_path();
+
         if !path.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -307,7 +390,14 @@ impl AuthorizedDirectories {
 
         let settings = self.settings.lock().unwrap();
         for directory in settings.authorized_directories.iter() {
-            let Ok(relative_path) = path.strip_prefix(directory) else {
+            #[cfg(windows)]
+            let normalized_dir = normalize_windows_lookup_path(directory);
+            #[cfg(windows)]
+            let dir_for_prefix = normalized_dir.as_path();
+            #[cfg(not(windows))]
+            let dir_for_prefix = directory.as_path();
+
+            let Ok(relative_path) = path.strip_prefix(dir_for_prefix) else {
                 continue;
             };
             if relative_path.components().any(|component| {

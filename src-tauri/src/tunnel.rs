@@ -20,6 +20,10 @@ use crate::mcp::{INSTANCE_HEADER, RemoteHostAllowlist};
 
 // Matches the provider's published ED25519 fingerprint in /docs/security.
 const LOCALHOST_RUN_HOST_KEY: &str = "localhost.run ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILVqOuSMnyeGDVO1lG6EaG5In/dXABCchhmHKkuRU2s9\n";
+#[cfg(windows)]
+const CLOUDFLARE_MISSING_BIN_ERROR: &str =
+    "未检测到 cloudflared，请在“通用设置”点击一键安装或运行 winget install Cloudflare.cloudflared";
+#[cfg(not(windows))]
 const CLOUDFLARE_MISSING_BIN_ERROR: &str =
     "未检测到 cloudflared，请先在终端运行 brew install cloudflared 安装";
 const SSH_VERIFY_ERROR: &str =
@@ -29,6 +33,7 @@ const CLOUDFLARE_QUICK_RATE_LIMIT_ERROR: &str = "Cloudflare 临时隧道接口�
 const QUICK_TUNNEL_UPSTREAM_URL: &str = "https://api.trycloudflare.com/tunnel";
 const RECONNECTING_ERROR_MESSAGE: &str = "隧道连接中断，正在自动重连…";
 const DEFAULT_RECONNECT_BACKOFF_SECS: [u64; 5] = [2, 5, 10, 20, 30];
+#[cfg(target_os = "macos")]
 const HOMEBREW_BOTTLE_MIRRORS: &[(&str, &str)] = &[
     (
         "清华 TUNA 镜像",
@@ -40,6 +45,7 @@ const HOMEBREW_BOTTLE_MIRRORS: &[(&str, &str)] = &[
     ),
 ];
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct HomebrewBottleSpec {
     version: String,
@@ -394,7 +400,12 @@ impl TunnelManager {
             return self.install_cloudflared_from_url(&url, asset_name, None);
         }
 
+        #[cfg(target_os = "macos")]
         let mut mirror_errors = Vec::new();
+        #[cfg(not(target_os = "macos"))]
+        let mirror_errors: Vec<String> = Vec::new();
+
+        #[cfg(target_os = "macos")]
         for (mirror_name, mirror_base) in HOMEBREW_BOTTLE_MIRRORS {
             match self.install_cloudflared_from_homebrew_mirror(mirror_base) {
                 Ok(status) => return Ok(status),
@@ -419,6 +430,7 @@ impl TunnelManager {
             })
     }
 
+    #[cfg(target_os = "macos")]
     fn install_cloudflared_from_homebrew_mirror(
         &self,
         mirror_base: &str,
@@ -432,6 +444,7 @@ impl TunnelManager {
         self.install_cloudflared_from_homebrew_bottle(&spec)
     }
 
+    #[cfg(target_os = "macos")]
     fn install_cloudflared_from_homebrew_bottle(
         &self,
         spec: &HomebrewBottleSpec,
@@ -439,7 +452,7 @@ impl TunnelManager {
         let (_cleanup, temp_dir) = self.prepare_cloudflared_temp_dir()?;
         let archive_path = temp_dir.join(&spec.archive_name);
 
-        let download = Command::new("/usr/bin/curl")
+        let download = crate::updater::hidden_command(crate::updater::curl_program())
             .args([
                 "--disable",
                 "--noproxy",
@@ -474,7 +487,7 @@ impl TunnelManager {
             .map_err(|error| format!("无法读取下载的镜像安装包：{error}"))?;
         verify_sha256_digest(&archive_bytes, &spec.sha256)?;
 
-        let extract = Command::new("/usr/bin/tar")
+        let extract = crate::updater::hidden_command(crate::updater::tar_program())
             .arg("-xzf")
             .arg(&archive_path)
             .arg("-C")
@@ -505,7 +518,7 @@ impl TunnelManager {
         let archive_path = temp_dir.join(asset_name);
 
         let run_download = |proxy: Option<&str>| -> Result<std::process::Output, String> {
-            let mut cmd = Command::new("/usr/bin/curl");
+            let mut cmd = crate::updater::hidden_command(crate::updater::curl_program());
             cmd.arg("--disable");
             if let Some(proxy_url) = proxy {
                 cmd.args([
@@ -571,7 +584,18 @@ impl TunnelManager {
             verify_sha256_digest(&archive_bytes, expected)?;
         }
 
-        let extract = Command::new("/usr/bin/tar")
+        let is_direct_exe = asset_name.to_ascii_lowercase().ends_with(".exe")
+            || download_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(download_url)
+                .to_ascii_lowercase()
+                .ends_with(".exe");
+        if is_direct_exe {
+            return self.finalize_extracted_cloudflared(&archive_path);
+        }
+
+        let extract = crate::updater::hidden_command(crate::updater::tar_program())
             .arg("-xzf")
             .arg(&archive_path)
             .arg("-C")
@@ -622,7 +646,7 @@ impl TunnelManager {
                 .map_err(|error| format!("无法设置 cloudflared 可执行权限：{error}"))?;
         }
 
-        let version_check = Command::new(extracted_bin)
+        let version_check = crate::updater::hidden_command(extracted_bin)
             .arg("--version")
             .stdin(Stdio::null())
             .output()
@@ -632,6 +656,10 @@ impl TunnelManager {
         }
 
         let dest_path = managed_cloudflared_path(&self.data_dir);
+        #[cfg(windows)]
+        if dest_path.exists() {
+            let _ = fs::remove_file(&dest_path);
+        }
         fs::rename(extracted_bin, &dest_path)
             .map_err(|error| format!("无法安装 cloudflared 组件：{error}"))?;
 
@@ -849,17 +877,23 @@ impl TunnelManager {
                 fs::create_dir_all(&self.data_dir).map_err(|error| error.to_string())?;
                 fs::write(&known_hosts, LOCALHOST_RUN_HOST_KEY)
                     .map_err(|error| error.to_string())?;
+                let null_ssh_config = if cfg!(windows) { "none" } else { "/dev/null" };
+                let global_known_hosts = if cfg!(windows) {
+                    "GlobalKnownHostsFile=none"
+                } else {
+                    "GlobalKnownHostsFile=/dev/null"
+                };
                 self.start_ssh_attempt(
                     session_id,
                     "localhost.run",
                     vec![
                         "-T".into(),
                         "-F".into(),
-                        "/dev/null".into(),
+                        null_ssh_config.into(),
                         "-o".into(),
-                        format!("UserKnownHostsFile={known_hosts:?}"),
+                        format!("UserKnownHostsFile={}", format_ssh_path(&known_hosts)),
                         "-o".into(),
-                        "GlobalKnownHostsFile=/dev/null".into(),
+                        global_known_hosts.into(),
                         "-o".into(),
                         "HostKeyAlgorithms=ssh-ed25519".into(),
                         "-o".into(),
@@ -879,6 +913,8 @@ impl TunnelManager {
                     "listen 127.0.0.1:{}, connect 127.0.0.1:{}",
                     config.remote_port, self.local_port
                 );
+                let self_hosted_known_hosts =
+                    format_ssh_path(&self.data_dir.join("self-hosted-known-hosts"));
                 self.start_ssh_attempt(
                     session_id,
                     "自备服务器",
@@ -891,8 +927,7 @@ impl TunnelManager {
                         "StrictHostKeyChecking=accept-new".into(),
                         "-o".into(),
                         format!(
-                            "UserKnownHostsFile={:?} ~/.ssh/known_hosts ~/.ssh/known_hosts2",
-                            self.data_dir.join("self-hosted-known-hosts")
+                            "UserKnownHostsFile={self_hosted_known_hosts} ~/.ssh/known_hosts ~/.ssh/known_hosts2"
                         ),
                         "-v".into(),
                         "-R".into(),
@@ -918,7 +953,7 @@ impl TunnelManager {
                     QuickTunnelProvisionShim::start(proxy, self.quick_tunnel_upstream_url()).ok()
                 });
                 let local_url = format!("http://127.0.0.1:{}", self.local_port);
-                let mut command = Command::new(binary);
+                let mut command = crate::updater::hidden_command(binary);
                 command.args(["tunnel", "--no-autoupdate"]);
                 if let Some(ref shim) = quick_shim {
                     command.args(["--quick-service", shim.url()]);
@@ -941,7 +976,7 @@ impl TunnelManager {
                     None => self.ensure_cloudflared_binary()?,
                 };
                 let endpoint = format!("https://{domain}/mcp");
-                let mut command = Command::new(binary);
+                let mut command = crate::updater::hidden_command(binary);
                 command
                     .args(["tunnel", "--no-autoupdate", "run"])
                     .env("TUNNEL_TOKEN", token);
@@ -962,7 +997,7 @@ impl TunnelManager {
         arguments: Vec<String>,
         endpoint_from_line: impl Fn(&str) -> Option<String> + Send + 'static,
     ) -> Result<ConnectedAttempt, String> {
-        let mut command = Command::new("/usr/bin/ssh");
+        let mut command = crate::updater::hidden_command(crate::updater::ssh_program());
         command
             .args([
                 "-S",
@@ -1379,12 +1414,12 @@ impl TunnelManager {
         QUICK_TUNNEL_UPSTREAM_URL.to_string()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_test_reconnect_backoff(&self, schedule: Vec<Duration>) {
         *self.reconnect_backoff.lock().unwrap() = schedule;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_test_verifier(
         &self,
         verifier: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
@@ -1392,7 +1427,7 @@ impl TunnelManager {
         *self.test_verifier.write().unwrap() = Some(Arc::new(verifier));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_test_quick_proxy(&self, proxy: Option<String>, upstream: Option<String>) {
         *self.test_quick_proxy.write().unwrap() = proxy;
         *self.test_quick_upstream.write().unwrap() = upstream;
@@ -1638,7 +1673,7 @@ fn run_quick_tunnel_curl_attempt(
     #[cfg(not(test))]
     let proto_rule = "=https";
 
-    let mut cmd = Command::new("/usr/bin/curl");
+    let mut cmd = crate::updater::hidden_command(crate::updater::curl_program());
     cmd.args(["--disable", "--silent", "--show-error"]);
     if let Some(proxy_url) = proxy {
         cmd.args(["--noproxy", "", "-x", proxy_url]);
@@ -1770,7 +1805,8 @@ fn probe_endpoint_once(
     expected_instance: &str,
     proxy: Option<&str>,
 ) -> Result<bool, String> {
-    let mut cmd = Command::new("/usr/bin/curl");
+    let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut cmd = crate::updater::hidden_command(crate::updater::curl_program());
     cmd.args(["--disable", "--silent", "--head"]);
     if let Some(proxy_url) = proxy {
         cmd.args(["--noproxy", "", "-x", proxy_url]);
@@ -1785,7 +1821,7 @@ fn probe_endpoint_once(
         "--proto",
         "=https",
         "--output",
-        "/dev/null",
+        null_sink,
         "--write-out",
         "%{http_code}",
         "--dump-header",
@@ -1858,8 +1894,31 @@ fn apply_rotated_endpoint(
     apply_rotated_endpoint_status(state, allowed_hosts, generation, next_endpoint).is_some()
 }
 
+fn format_ssh_path(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        format_windows_ssh_path_str(&path.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        format!("{path:?}")
+    }
+}
+
+#[cfg(any(windows, test))]
+fn format_windows_ssh_path_str(raw: &str) -> String {
+    format!("\"{}\"", raw.replace('\\', "/").replace('"', ""))
+}
+
 fn managed_cloudflared_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("bin").join("cloudflared")
+    #[cfg(windows)]
+    {
+        data_dir.join("bin").join("cloudflared.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        data_dir.join("bin").join("cloudflared")
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1882,33 +1941,67 @@ fn explicit_cloudflared_env() -> Option<PathBuf> {
 }
 
 fn default_system_cloudflared_candidates() -> Vec<PathBuf> {
-    let mut candidates = vec![
-        PathBuf::from("/opt/homebrew/bin/cloudflared"),
-        PathBuf::from("/usr/local/bin/cloudflared"),
-    ];
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".local/bin/cloudflared"));
+    #[cfg(windows)]
+    {
+        let mut candidates = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(dir) = std::env::var_os(env_key) {
+                candidates.push(PathBuf::from(dir).join("cloudflared").join("cloudflared.exe"));
+            }
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local_app_data)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("cloudflared.exe"),
+            );
+        }
+        candidates
     }
-    candidates
+    #[cfg(not(windows))]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/opt/homebrew/bin/cloudflared"),
+            PathBuf::from("/usr/local/bin/cloudflared"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            candidates.push(PathBuf::from(home).join(".local/bin/cloudflared"));
+        }
+        candidates
+    }
 }
 
 fn find_cloudflared_on_path() -> Option<PathBuf> {
-    if let Ok(output) = Command::new("/usr/bin/which")
-        .arg("cloudflared")
+    #[cfg(windows)]
+    let locator = ("where.exe", "cloudflared");
+    #[cfg(not(windows))]
+    let locator = ("/usr/bin/which", "cloudflared");
+
+    if let Ok(output) = crate::updater::hidden_command(locator.0)
+        .arg(locator.1)
         .stdin(Stdio::null())
         .output()
         && output.status.success()
     {
-        let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !resolved.is_empty() {
-            let candidate = PathBuf::from(resolved);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let resolved = line.trim();
+            if !resolved.is_empty() {
+                let candidate = PathBuf::from(resolved);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
             }
         }
     }
 
-    Command::new("cloudflared")
+    let fallback_bin = if cfg!(windows) {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
+    };
+    crate::updater::hidden_command(fallback_bin)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1916,7 +2009,7 @@ fn find_cloudflared_on_path() -> Option<PathBuf> {
         .status()
         .ok()
         .filter(|status| status.success())
-        .map(|_| PathBuf::from("cloudflared"))
+        .map(|_| PathBuf::from(fallback_bin))
 }
 
 fn find_cloudflared_binary(data_dir: &Path) -> CloudflaredStatus {
@@ -1981,6 +2074,7 @@ fn find_cloudflared_binary_with(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn current_cloudflared_arch() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         "aarch64"
@@ -1992,13 +2086,25 @@ fn current_cloudflared_arch() -> &'static str {
 }
 
 fn cloudflared_release_asset_name() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "cloudflared-darwin-arm64.tgz"
-    } else {
-        "cloudflared-darwin-amd64.tgz"
+    #[cfg(windows)]
+    {
+        if cfg!(target_arch = "x86") {
+            "cloudflared-windows-386.exe"
+        } else {
+            "cloudflared-windows-amd64.exe"
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if cfg!(target_arch = "aarch64") {
+            "cloudflared-darwin-arm64.tgz"
+        } else {
+            "cloudflared-darwin-amd64.tgz"
+        }
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_safe_homebrew_token(token: &str) -> bool {
     !token.is_empty()
         && !token.starts_with('.')
@@ -2009,13 +2115,14 @@ fn is_safe_homebrew_token(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+#[cfg(target_os = "macos")]
 fn fetch_homebrew_formula_json(mirror_base: &str) -> Result<String, String> {
     let trimmed_base = mirror_base.trim().trim_end_matches('/');
     if trimmed_base.is_empty() {
         return Err("镜像地址为空".into());
     }
     let formula_url = format!("{trimmed_base}/api/formula/cloudflared.json");
-    let output = Command::new("/usr/bin/curl")
+    let output = crate::updater::hidden_command(crate::updater::curl_program())
         .args([
             "--disable",
             "--noproxy",
@@ -2045,6 +2152,7 @@ fn fetch_homebrew_formula_json(mirror_base: &str) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|error| format!("镜像元数据 UTF-8 无效：{error}"))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn resolve_homebrew_bottle_for_arch(
     formula_json: &str,
     mirror_base: &str,
@@ -2113,6 +2221,7 @@ fn resolve_homebrew_bottle_for_arch(
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn select_homebrew_bottle_tag_and_sha256(
     files: &serde_json::Map<String, serde_json::Value>,
     target_arch: &str,
@@ -2169,7 +2278,7 @@ fn fetch_github_release_sha256(asset_name: &str) -> Option<String> {
         "https://api.github.com/repos/cloudflare/cloudflared/releases/latest";
 
     let run_attempt = |proxy: Option<&str>| -> Option<std::process::Output> {
-        let mut cmd = Command::new("/usr/bin/curl");
+        let mut cmd = crate::updater::hidden_command(crate::updater::curl_program());
         cmd.arg("--disable");
         if let Some(proxy_url) = proxy {
             cmd.args([
@@ -2381,22 +2490,26 @@ mod tests {
     use std::{
         fs,
         path::{Path, PathBuf},
-        process::Command,
         sync::{Arc, Mutex, MutexGuard},
         thread,
         time::{Duration, Instant},
     };
+    #[cfg(unix)]
+    use std::process::Command;
 
     use sha2::{Digest, Sha256};
 
     use super::{
-        CLOUDFLARE_MISSING_BIN_ERROR, CloudflareNamedConfigView, CloudflareNamedInput,
-        CloudflaredStatus, HomebrewBottleSpec, RECONNECTING_ERROR_MESSAGE, TunnelStatus,
-        cloudflare_named_registered, cloudflare_quick_endpoint, cloudflared_release_asset_name,
-        current_cloudflared_arch, extract_github_asset_sha256, find_cloudflared_binary_with,
-        hex_encode, hosted_endpoint, resolve_homebrew_bottle_for_arch, validate_cloudflare_token,
-        validate_domain, validate_ssh_host, validate_ssh_user,
+        CLOUDFLARE_MISSING_BIN_ERROR, CloudflareNamedConfigView, CloudflaredStatus,
+        HomebrewBottleSpec, cloudflare_named_registered, cloudflare_quick_endpoint,
+        cloudflared_release_asset_name, extract_github_asset_sha256, find_cloudflared_binary_with,
+        format_windows_ssh_path_str, hex_encode, hosted_endpoint, resolve_homebrew_bottle_for_arch,
+        validate_cloudflare_token, validate_domain, validate_ssh_host, validate_ssh_user,
     };
+    #[cfg(target_os = "macos")]
+    use super::current_cloudflared_arch;
+    #[cfg(unix)]
+    use super::{CloudflareNamedInput, RECONNECTING_ERROR_MESSAGE, TunnelStatus};
 
     static CLOUDFLARED_ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2467,15 +2580,14 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
     fn build_mock_cloudflared_tgz(staging_dir: &Path, script_body: &str) -> PathBuf {
-        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
         let pkg_dir = staging_dir.join("pkg");
         fs::create_dir_all(&pkg_dir).unwrap();
         let bin_path = pkg_dir.join("cloudflared");
         fs::write(&bin_path, script_body).unwrap();
-        #[cfg(unix)]
         fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
 
         let archive_path = staging_dir.join(cloudflared_release_asset_name());
@@ -2491,6 +2603,7 @@ mod tests {
         archive_path
     }
 
+    #[cfg(unix)]
     fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -2603,6 +2716,7 @@ mod tests {
         fs::remove_dir_all(data_dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn cloudflare_quick_spawns_cloudflared_targeting_local_mcp_port() {
         #[cfg(unix)]
@@ -2644,6 +2758,7 @@ mod tests {
         fs::remove_dir_all(data_dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn cloudflare_named_config_persists_with_0600_masks_secret_and_reuses_saved_token() {
         #[cfg(unix)]
@@ -2799,15 +2914,20 @@ mod tests {
 
     #[test]
     fn hosted_tunnel_domain_rotation_updates_endpoint_and_host_allowlist() {
-        use std::{
-            process::{Command, Stdio},
-            sync::Mutex,
-        };
+        use std::{process::Stdio, sync::Mutex};
 
         let allowed_hosts = crate::mcp::RemoteHostAllowlist::default();
         allowed_hosts.allow("first.app.lhr.life".into());
-        let child = Command::new("/bin/sleep")
-            .arg("5")
+        #[cfg(windows)]
+        let mut sleep_cmd = crate::updater::hidden_command("ping.exe");
+        #[cfg(windows)]
+        sleep_cmd.args(["-n", "6", "127.0.0.1"]);
+        #[cfg(not(windows))]
+        let mut sleep_cmd = crate::updater::hidden_command("/bin/sleep");
+        #[cfg(not(windows))]
+        sleep_cmd.arg("5");
+
+        let child = sleep_cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2848,6 +2968,7 @@ mod tests {
         assert!(allowed_hosts.contains("rotated.app.lhr.life"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn install_cloudflared_extracts_tgz_verifies_sha256_and_marks_managed_binary() {
         #[cfg(unix)]
@@ -2964,6 +3085,7 @@ mod tests {
         fs::remove_dir_all(root_dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn unexpected_tunnel_exit_triggers_auto_reconnect_listener_events_and_stop_cancels_immediately()
     {
@@ -3098,6 +3220,7 @@ mod tests {
         fs::remove_dir_all(data_dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn starting_new_tunnel_while_reconnecting_cancels_pending_reconnect_and_switches_provider() {
         #[cfg(unix)]
@@ -3338,6 +3461,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn homebrew_mirror_installer_extracts_3_level_bottle_enforces_sha256_and_rejects_symlinks() {
         #[cfg(unix)]
@@ -3662,7 +3786,7 @@ mod tests {
     }
 
     fn curl_shim_request(method: &str, url: &str, body: Option<&str>) -> (u16, String) {
-        let mut cmd = Command::new("/usr/bin/curl");
+        let mut cmd = crate::updater::hidden_command(crate::updater::curl_program());
         cmd.args([
             "--disable",
             "--noproxy",
@@ -3773,6 +3897,7 @@ mod tests {
         drop(shim_both_fail);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cloudflare_quick_wires_quick_service_shim_and_translates_429_error() {
         #[cfg(unix)]
@@ -3828,5 +3953,110 @@ mod tests {
         assert_eq!(err, CLOUDFLARE_QUICK_RATE_LIMIT_ERROR);
 
         fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn windows_ssh_path_and_named_config_view_work_across_platforms() {
+        assert_eq!(
+            format_windows_ssh_path_str(r"C:\Users\Alice Smith\AppData\Roaming\known_hosts"),
+            "\"C:/Users/Alice Smith/AppData/Roaming/known_hosts\""
+        );
+
+        let data_dir = unique_temp_dir("share-file-mcp-cross-named-cfg");
+        fs::create_dir_all(&data_dir).unwrap();
+        let manager = crate::tunnel::TunnelManager::new(
+            data_dir.clone(),
+            31299,
+            crate::mcp::RemoteHostAllowlist::default(),
+        );
+        let secret = "eyJhIjoiMTIzNDU2Nzg5MCIsInQiOiJhYmNkZWZnaCIsInMiOiJzZWNyZXQifQ==";
+        manager
+            .save_cloudflare_named_config(&super::StoredCloudflareNamedConfig {
+                domain: "files.example.com".into(),
+                token: secret.into(),
+            })
+            .unwrap();
+        assert_eq!(
+            manager.cloudflare_named_config().unwrap(),
+            CloudflareNamedConfigView {
+                domain: "files.example.com".into(),
+                has_token: true,
+            }
+        );
+
+        let isolated = find_cloudflared_binary_with(&data_dir, None, &[], false);
+        assert_eq!(
+            isolated,
+            CloudflaredStatus {
+                installed: false,
+                path: None,
+                managed: false,
+            }
+        );
+
+        let asset_name = cloudflared_release_asset_name();
+        let fake_sha = hex_encode(Sha256::digest(b"cloudflared-binary").as_slice());
+        let release_json = format!(
+            r#"{{"assets":[{{"name":"{asset_name}","digest":"sha256:{fake_sha}"}}]}}"#
+        );
+        assert_eq!(
+            extract_github_asset_sha256(&release_json, asset_name).as_deref(),
+            Some(fake_sha.as_str())
+        );
+
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_cloudflared_installs_direct_exe_verifies_sha256_and_marks_managed_binary() {
+        let root_dir = unique_temp_dir("share-file-mcp-cf-win-exe");
+        let staging_dir = root_dir.join("staging");
+        let data_dir = root_dir.join("data");
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let asset_name = cloudflared_release_asset_name();
+        assert!(asset_name.ends_with(".exe"));
+        let staged_exe = staging_dir.join(asset_name);
+        // Copy System32\curl.exe as a real signed PE binary whose `--version` exits 0.
+        fs::copy(crate::updater::curl_program(), &staged_exe).unwrap();
+        let exe_bytes = fs::read(&staged_exe).unwrap();
+        let exe_sha = hex_encode(Sha256::digest(&exe_bytes).as_slice());
+        let exe_url = url::Url::from_file_path(&staged_exe).unwrap().to_string();
+
+        let _env = ScopedCloudflaredEnv::set_tgz_url(&exe_url);
+        let manager = crate::tunnel::TunnelManager::new(
+            data_dir.clone(),
+            45199,
+            crate::mcp::RemoteHostAllowlist::default(),
+        );
+
+        let bad_sha = manager
+            .install_cloudflared_from_url(&exe_url, asset_name, Some(&"f".repeat(64)))
+            .unwrap_err();
+        assert!(bad_sha.contains("SHA-256"));
+        assert!(!data_dir.join("bin").join("cloudflared.exe").exists());
+
+        let installed = manager
+            .install_cloudflared_from_url(&exe_url, asset_name, Some(&exe_sha))
+            .unwrap();
+        let expected_bin = data_dir.join("bin").join("cloudflared.exe");
+        assert_eq!(
+            installed,
+            CloudflaredStatus {
+                installed: true,
+                path: Some(expected_bin.to_string_lossy().into_owned()),
+                managed: true,
+            }
+        );
+        assert!(expected_bin.is_file());
+        assert_eq!(manager.cloudflared_status(), installed);
+
+        // Upgrading over an existing cloudflared.exe succeeds without rename conflict.
+        let upgraded = manager.install_cloudflared().unwrap();
+        assert_eq!(upgraded, installed);
+
+        fs::remove_dir_all(root_dir).unwrap();
     }
 }

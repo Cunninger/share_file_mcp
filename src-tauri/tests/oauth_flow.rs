@@ -1,9 +1,10 @@
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use base64::{
     Engine,
@@ -20,15 +21,28 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use share_file_mcp_lib::{
     access_key::{AccessKeyManager, AccessKeyState},
-    folders::AuthorizedDirectories,
+    folders::{AuthorizedDirectories, normalize_verbatim_path},
     mcp::{self, RemoteHostAllowlist},
     oauth::OAuthManager,
 };
 use url::Url;
 
 fn curl(args: &[&str]) -> (String, String) {
-    let output = Command::new("/usr/bin/curl")
-        .args(["--disable", "--suppress-connect-headers", "-sS", "-D", "-"])
+    let curl_bin = if cfg!(windows) {
+        "curl.exe"
+    } else {
+        "/usr/bin/curl"
+    };
+    let output = Command::new(curl_bin)
+        .args([
+            "--disable",
+            "--noproxy",
+            "127.0.0.1,localhost",
+            "--suppress-connect-headers",
+            "-sS",
+            "-D",
+            "-",
+        ])
         .args(args)
         .output()
         .expect("curl must execute");
@@ -250,7 +264,7 @@ async fn gemini_oauth_discovery_dcr_basic_auth_pkce_mcp_refresh_revoke_and_redac
     let init_json: Value = serde_json::from_str(&init_body).unwrap();
     assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
 
-    let folder_path = shared_folder.canonicalize().unwrap();
+    let folder_path = normalize_verbatim_path(shared_folder.canonicalize().unwrap());
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(mcp_url.clone())
             .auth_header(access_token.clone()),
@@ -314,8 +328,11 @@ async fn gemini_oauth_discovery_dcr_basic_auth_pkce_mcp_refresh_revoke_and_redac
 
     // 10. Request log records only timestamp, method, path, status — no query params or secrets.
     let log_path = data_dir.join("requests.log");
-    let log_meta = fs::metadata(&log_path).unwrap();
-    assert_eq!(log_meta.permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        let log_meta = fs::metadata(&log_path).unwrap();
+        assert_eq!(log_meta.permissions().mode() & 0o777, 0o600);
+    }
     let log_contents = fs::read_to_string(&log_path).unwrap();
     assert!(log_contents.contains("POST /mcp 401"));
     assert!(log_contents.contains("GET /.well-known/oauth-protected-resource/mcp 200"));
@@ -542,7 +559,8 @@ async fn hosted_tunnel_supports_gemini_oauth_discovery_dcr_pkce_mcp_refresh_and_
             .to_owned();
 
         // 6. MCP tool call over public HTTPS tunnel using OAuth access_token.
-        let folder_path = shared_folder.canonicalize().map_err(|e| e.to_string())?;
+        let folder_path =
+            normalize_verbatim_path(shared_folder.canonicalize().map_err(|e| e.to_string())?);
         let transport = StreamableHttpClientTransport::from_config(
             StreamableHttpClientTransportConfig::with_uri(mcp_url.clone())
                 .auth_header(access_token),
@@ -879,7 +897,7 @@ async fn multi_cloud_chatgpt_claude_vertex_loopback_oidc_rfc9207_scope_and_sumi_
     .unwrap();
     let base = format!("http://127.0.0.1:{}", server.local_port());
     let mcp_url = format!("{base}/mcp");
-    let canonical_specs = specs_folder.canonicalize().unwrap();
+    let canonical_specs = normalize_verbatim_path(specs_folder.canonicalize().unwrap());
 
     // 1. Both OAuth AS metadata and OIDC discovery (/.well-known/openid-configuration) resolve
     //    and advertise RFC 9207 `authorization_response_iss_parameter_supported: true`.

@@ -78,6 +78,12 @@ type RequestLogEntry = {
 const IS_TAURI_RUNTIME = "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
 const BROWSER_DEMO_PARAMS = !IS_TAURI_RUNTIME ? new URLSearchParams(window.location.search) : null;
 const IS_BROWSER_DEMO = !IS_TAURI_RUNTIME && BROWSER_DEMO_PARAMS?.get("demo") === "1";
+const DEMO_OS_OVERRIDE = BROWSER_DEMO_PARAMS?.get("os");
+const IS_WINDOWS =
+  DEMO_OS_OVERRIDE === "win" ||
+  DEMO_OS_OVERRIDE === "windows" ||
+  (DEMO_OS_OVERRIDE !== "mac" &&
+    /Win/i.test(navigator.userAgent || navigator.platform || ""));
 
 const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".tab-pill[data-tab]"));
 const tabPanels: Record<TabId, HTMLElement> = {
@@ -166,7 +172,12 @@ const refreshLogsButton = document.querySelector<HTMLButtonElement>("#refresh-lo
 const clearLogsButton = document.querySelector<HTMLButtonElement>("#clear-logs")!;
 
 const autostartToggle = document.querySelector<HTMLButtonElement>("#autostart-toggle")!;
+const autostartDesc = document.querySelector<HTMLElement>("#autostart-desc");
 const hideDockToggle = document.querySelector<HTMLButtonElement>("#hide-dock-toggle")!;
+const hideDockLabel = document.querySelector<HTMLElement>("#hide-dock-label");
+const hideDockDesc = document.querySelector<HTMLElement>("#hide-dock-desc");
+const readOnlyDesc = document.querySelector<HTMLElement>("#readonly-desc");
+const workspaceFooterText = document.querySelector<HTMLElement>("#workspace-footer-text");
 const cloudflaredStatusText = document.querySelector<HTMLElement>("#cloudflared-status-text")!;
 const installCloudflaredButton = document.querySelector<HTMLButtonElement>("#install-cloudflared-btn")!;
 const appVersionText = document.querySelector<HTMLElement>("#app-version-text")!;
@@ -181,17 +192,20 @@ const downloadUpdateButton = document.querySelector<HTMLButtonElement>("#downloa
 const MASKED_ACCESS_KEY = "••••••••••••••••••••";
 const DEMO_ACCESS_KEY = "sfmcp_live_9k3vQ8mN2xR7pL4wT6yH";
 const DEMO_UPDATE_INFO: UpdateInfo = {
-  currentVersion: "0.1.2",
-  latestVersion: "0.2.0",
+  currentVersion: "0.2.0",
+  latestVersion: "0.3.0",
   hasUpdate: true,
-  releaseUrl: "https://github.com/cunninger/share_file_mcp/releases/tag/v0.2.0",
+  releaseUrl: "https://github.com/cunninger/share_file_mcp/releases/tag/v0.3.0",
   releaseNotes:
-    "• 新增开机自动启动与纯菜单栏驻留模式\n• 内置 Cloudflare 隧道组件免 Homebrew 一键下载管理\n• 支持公网隧道意外断线后的指数退避自动重连\n• 新增应用内版本检查与安装包 SHA-256 自动校验",
-  assetName: "Share.File.MCP_0.2.0_aarch64.dmg",
-  assetUrl:
-    "https://github.com/cunninger/share_file_mcp/releases/download/v0.2.0/Share.File.MCP_0.2.0_aarch64.dmg",
+    "• 原生支持 macOS 菜单栏与 Windows 10/11 系统托盘双平台常驻\n• 内置 Cloudflare 隧道组件免手动配置一键下载与 SHA-256 校验\n• 支持公网隧道意外断线后的指数退避自动重连\n• 应用内版本检查与安装包 SHA-256 自动校验",
+  assetName: IS_WINDOWS
+    ? "Share.File.MCP_0.3.0_x64-setup.exe"
+    : "Share.File.MCP_0.3.0_aarch64.dmg",
+  assetUrl: IS_WINDOWS
+    ? "https://github.com/cunninger/share_file_mcp/releases/download/v0.3.0/Share.File.MCP_0.3.0_x64-setup.exe"
+    : "https://github.com/cunninger/share_file_mcp/releases/download/v0.3.0/Share.File.MCP_0.3.0_aarch64.dmg",
   sha256Url:
-    "https://github.com/cunninger/share_file_mcp/releases/download/v0.2.0/Share.File.MCP_0.2.0_aarch64.dmg.sha256",
+    "https://github.com/cunninger/share_file_mcp/releases/download/v0.3.0/SHA256SUMS.txt",
 };
 
 let currentLocalEndpoint = "";
@@ -213,7 +227,7 @@ let cloudflaredStatus: CloudflaredStatus = {
   managed: false,
 };
 let cloudflaredBusy = false;
-let nativeAppVersion = "0.1.2";
+let nativeAppVersion = "0.2.0";
 let updateInfo: UpdateInfo | null = null;
 let updateCheckBusy = false;
 let updateDownloadBusy = false;
@@ -271,16 +285,48 @@ function formatCompactLocalUrl(url: string): string {
 
 function formatVersionTag(version: string): string {
   const trimmed = version.trim();
-  if (!trimmed) return "v0.1.2";
+  if (!trimmed) return "v0.2.0";
   return trimmed.startsWith("v") || trimmed.startsWith("V")
     ? `v${trimmed.slice(1)}`
     : `v${trimmed}`;
 }
 
+function applyPlatformCopy() {
+  if (!IS_WINDOWS) return;
+  if (readOnlyDesc) {
+    readOnlyDesc.textContent =
+      "仅允许 AI 浏览、读取与搜索文件，禁止创建、修改或移入系统回收站";
+  }
+  if (autostartDesc) {
+    autostartDesc.textContent = "登录 Windows 时静默启动并驻留右下角系统托盘";
+  }
+  if (hideDockLabel) {
+    hideDockLabel.textContent = "纯托盘驻留模式";
+  }
+  if (hideDockDesc) {
+    hideDockDesc.textContent =
+      "关闭主窗口时同时隐藏底部任务栏图标，仅保留右下角系统托盘图标";
+  }
+  if (workspaceFooterText) {
+    workspaceFooterText.textContent =
+      "正在本机运行 · 关闭窗口后驻留系统托盘后台服务";
+  }
+  if (!tunnelConnected && !tunnelReconnecting) {
+    tunnelStatusLabel.textContent =
+      "仅本机访问 · 同一台电脑上的 AI 客户端可直接连接";
+  }
+  if (!cloudflaredStatus.installed) {
+    cloudflaredStatusText.textContent =
+      "未安装 · 首次连接时自动下载官方组件（自动 SHA-256 校验）";
+  }
+}
+
 async function openExternalUrl(url: string): Promise<void> {
   const trimmed = url.trim();
   if (!trimmed) return;
-  if (IS_BROWSER_DEMO) {
+  applyPlatformCopy();
+
+if (IS_BROWSER_DEMO) {
     window.open(trimmed, "_blank", "noopener,noreferrer");
     return;
   }
@@ -289,7 +335,9 @@ async function openExternalUrl(url: string): Promise<void> {
 
 async function copyToClipboard(text: string): Promise<void> {
   if (!text) return;
-  if (IS_BROWSER_DEMO) {
+  applyPlatformCopy();
+
+if (IS_BROWSER_DEMO) {
     await navigator.clipboard?.writeText(text);
     return;
   }
@@ -611,7 +659,9 @@ function renderTunnelStatus(status: TunnelStatus) {
     reconnectDetail.textContent = detail;
     reconnectDetail.title = detail;
   } else {
-    tunnelStatusLabel.textContent = "仅本机访问 · 同一台 Mac 上的 AI 客户端可直接连接";
+    tunnelStatusLabel.textContent = IS_WINDOWS
+      ? "仅本机访问 · 同一台电脑上的 AI 客户端可直接连接"
+      : "仅本机访问 · 同一台 Mac 上的 AI 客户端可直接连接";
     tunnelStatusLabel.dataset.state = "";
     reconnectDetail.textContent = "";
     reconnectDetail.title = "";
@@ -679,7 +729,9 @@ function renderOAuthClients(clients: OAuthClientSummary[]) {
       revokeButton.disabled = true;
       revokeAllOAuthButton.disabled = true;
       try {
-        if (IS_BROWSER_DEMO) {
+        applyPlatformCopy();
+
+if (IS_BROWSER_DEMO) {
           oauthActionBusy = false;
           renderOAuthClients(clients.filter((item) => item.clientId !== client.clientId));
         } else {
@@ -852,8 +904,9 @@ function renderCloudflaredStatus(status: CloudflaredStatus) {
   } else if (status.installed) {
     cloudflaredStatusText.textContent = "已就绪 · 系统环境";
   } else {
-    cloudflaredStatusText.textContent =
-      "未安装 · 优先通过清华 TUNA 国内镜像高速下载（自动 SHA-256 校验）";
+    cloudflaredStatusText.textContent = IS_WINDOWS
+      ? "未安装 · 首次连接时自动下载官方组件（自动 SHA-256 校验）"
+      : "未安装 · 优先通过清华 TUNA 国内镜像高速下载（自动 SHA-256 校验）";
   }
   cloudflaredStatusText.title = status.path ?? "";
 
@@ -912,7 +965,9 @@ function syncUpdateSheetView() {
   const currentVer = formatVersionTag(updateInfo?.currentVersion ?? nativeAppVersion);
   const latestVer = formatVersionTag(updateInfo?.latestVersion ?? nativeAppVersion);
   sheetUpdateTitle.textContent = `发现新版本 ${latestVer}`;
-  sheetUpdateSubtitle.textContent = `当前版本 ${currentVer} · 下载后自动校验 SHA-256 并在访达中定位`;
+  sheetUpdateSubtitle.textContent = IS_WINDOWS
+    ? `当前版本 ${currentVer} · 下载后自动校验 SHA-256 并在资源管理器中定位`
+    : `当前版本 ${currentVer} · 下载后自动校验 SHA-256 并在访达中定位`;
 
   const notes = (updateInfo?.releaseNotes ?? "").trim();
   updateReleaseNotes.textContent = notes || "包含稳定性改进与体验优化。";
@@ -960,7 +1015,9 @@ async function syncNativeAppVersion() {
 
 async function checkAppUpdate(interactive: boolean) {
   if (updateCheckBusy) return;
-  if (IS_BROWSER_DEMO) {
+  applyPlatformCopy();
+
+if (IS_BROWSER_DEMO) {
     updateCheckBusy = true;
     syncCheckUpdateButton();
     await new Promise((resolve) => window.setTimeout(resolve, 260));
@@ -1032,7 +1089,9 @@ async function changeTunnel(
   config?: SelfHostedConfig | CloudflareNamedConfig,
 ): Promise<boolean> {
   const wasReconnecting = tunnelReconnecting;
-  if (IS_BROWSER_DEMO) {
+  applyPlatformCopy();
+
+if (IS_BROWSER_DEMO) {
     if (command === "stop_tunnel") {
       renderTunnelStatus({ connected: false, provider: null, endpoint: null, error: null });
       showMessage(wasReconnecting ? "已取消自动重连" : "已断开远程隧道");
@@ -1337,7 +1396,9 @@ revokeAllOAuthButton.addEventListener("click", async () => {
   oauthActionBusy = true;
   revokeAllOAuthButton.disabled = true;
   try {
-    if (IS_BROWSER_DEMO) {
+    applyPlatformCopy();
+
+if (IS_BROWSER_DEMO) {
       oauthActionBusy = false;
       renderOAuthClients([]);
       showMessage("已撤销全部客户端授权");
@@ -1404,7 +1465,15 @@ hideDockToggle.addEventListener("click", async () => {
       ? { ...appPreferences, hideDockOnClose: nextEnabled }
       : await invoke<AppPreferences>("set_hide_dock_on_close", { enabled: nextEnabled });
     renderAppPreferences(updated);
-    showMessage(updated.hideDockOnClose ? "已开启纯菜单栏模式" : "已恢复显示 Dock 图标");
+    showMessage(
+      updated.hideDockOnClose
+        ? IS_WINDOWS
+          ? "已开启纯托盘驻留模式"
+          : "已开启纯菜单栏模式"
+        : IS_WINDOWS
+          ? "已恢复显示任务栏图标"
+          : "已恢复显示 Dock 图标",
+    );
   } catch (error) {
     showMessage(String(error), true);
   } finally {
@@ -1505,8 +1574,12 @@ downloadUpdateButton.addEventListener("click", async () => {
     closeSheet();
     showMessage(
       result.sha256Verified
-        ? "安装包已通过 SHA-256 校验并在访达中定位"
-        : "安装包已下载并在访达中定位",
+        ? IS_WINDOWS
+          ? "已下载并通过 SHA-256 校验，已在资源管理器中定位安装包"
+          : "已下载并通过 SHA-256 校验，已在访达中定位安装包"
+        : IS_WINDOWS
+          ? "安装包已下载并在资源管理器中定位"
+          : "安装包已下载并在访达中定位",
     );
   } catch (error) {
     updateDownloadBusy = false;
@@ -1570,7 +1643,7 @@ function initBrowserDemoPreview() {
       ? DEMO_UPDATE_INFO
       : {
           ...DEMO_UPDATE_INFO,
-          latestVersion: "0.1.2",
+          latestVersion: "0.2.0",
           hasUpdate: false,
         },
   );
@@ -1644,6 +1717,8 @@ function initBrowserDemoPreview() {
     openSheet(sheet);
   }
 }
+
+applyPlatformCopy();
 
 if (IS_BROWSER_DEMO) {
   initBrowserDemoPreview();

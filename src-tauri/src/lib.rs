@@ -24,6 +24,8 @@ fn show_main_window(app: &tauri::AppHandle) {
     #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "windows")]
+        let _ = window.set_skip_taskbar(false);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -92,13 +94,34 @@ pub fn run() {
                 ],
             )?;
 
+            #[cfg(target_os = "macos")]
             let tray_icon =
                 tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))?;
+            #[cfg(not(target_os = "macos"))]
+            let tray_icon =
+                tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
             let tray_read_only_item = read_only_item.clone();
-            TrayIconBuilder::new()
-                .icon_templated(tray_icon)
+            let tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("Share File MCP")
+                .tooltip("Share File MCP");
+            #[cfg(target_os = "macos")]
+            let tray_builder = tray_builder.icon_templated(tray_icon);
+            #[cfg(not(target_os = "macos"))]
+            let tray_builder = tray_builder
+                .icon(tray_icon)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+
+            tray_builder
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "open" => show_main_window(app),
                     "read_only" => {
@@ -140,6 +163,10 @@ pub fn run() {
             if prefs::PreferencesManager::launched_in_background() {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
+                    #[cfg(target_os = "windows")]
+                    if preferences.get().hide_dock_on_close {
+                        let _ = window.set_skip_taskbar(true);
+                    }
                 }
                 if preferences.get().hide_dock_on_close {
                     #[cfg(target_os = "macos")]
@@ -174,6 +201,10 @@ pub fn run() {
                     let _ = window
                         .app_handle()
                         .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    #[cfg(target_os = "windows")]
+                    if let Some(main_window) = window.app_handle().get_webview_window("main") {
+                        let _ = main_window.set_skip_taskbar(true);
+                    }
                 }
             }
         })
@@ -436,6 +467,14 @@ fn set_hide_dock_on_close(
         };
         let _ = app.set_activation_policy(policy);
     }
+    #[cfg(target_os = "windows")]
+    if let Some(window) = app.get_webview_window("main") {
+        if !enabled {
+            let _ = window.set_skip_taskbar(false);
+        } else if !window.is_visible().unwrap_or(true) {
+            let _ = window.set_skip_taskbar(true);
+        }
+    }
     let _ = app.emit("preferences-changed", updated);
     Ok(updated)
 }
@@ -459,7 +498,9 @@ async fn download_app_update(
         .download_dir()
         .ok()
         .or_else(|| {
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join("Downloads"))
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| std::path::PathBuf::from(home).join("Downloads"))
         })
         .ok_or_else(|| "无法确定下载目录".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {

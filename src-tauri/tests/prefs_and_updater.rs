@@ -6,22 +6,24 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Mutex, atomic::{AtomicU64, Ordering as AtomicOrdering}},
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::process::Command;
 
 use prefs::{
     AppPreferences, BACKGROUND_ARG, LAUNCH_AGENT_LABEL, LAUNCH_AGENT_PLIST_NAME,
-    PREFERENCES_FILE_NAME, PreferencesManager,
+    PREFERENCES_FILE_NAME, PreferencesManager, format_windows_run_command,
 };
 use sha2::{Digest, Sha256};
 use updater::{
     ALLOW_FILE_URL_ENV, DEFAULT_RELEASES_URL, DEFAULT_UPDATE_API_URL, GithubReleaseAsset,
     UPDATE_API_URL_ENV, UpdateInfo, check_for_update, check_for_update_with_api_url,
-    compare_semver, download_update, is_newer_version, sanitize_dmg_asset_name,
-    select_dmg_asset_for_arch,
+    compare_semver, download_update, is_newer_version, parse_windows_reg_proxy_output,
+    sanitize_dmg_asset_name, sanitize_installer_asset_name, select_dmg_asset_for_arch,
+    select_installer_asset,
 };
 use url::Url;
 
@@ -173,14 +175,20 @@ fn preferences_manager_generates_valid_plist_removes_it_and_persists_across_relo
     assert!(plist_xml.contains("<key>RunAtLoad</key>\n    <true/>"));
     assert!(plist_xml.contains("<key>ProcessType</key>\n    <string>Interactive</string>"));
 
-    // Verify Apple's native plutil accepts the generated plist XML cleanly.
-    let plutil_status = Command::new("/usr/bin/plutil")
-        .arg("-lint")
-        .arg("-s")
-        .arg(&plist_file)
-        .status()
-        .expect("run /usr/bin/plutil -lint");
-    assert!(plutil_status.success(), "plutil -lint rejected generated plist");
+    // Verify Apple's native plutil accepts the generated plist XML cleanly on macOS.
+    #[cfg(target_os = "macos")]
+    {
+        let plutil_status = Command::new("/usr/bin/plutil")
+            .arg("-lint")
+            .arg("-s")
+            .arg(&plist_file)
+            .status()
+            .expect("run /usr/bin/plutil -lint");
+        assert!(
+            plutil_status.success(),
+            "plutil -lint rejected generated plist"
+        );
+    }
 
     // Enable hide_dock_on_close and verify reload persistence.
     let updated = manager
@@ -244,23 +252,71 @@ fn preferences_manager_default_load_and_background_arg_detection() {
     ));
     let _ = PreferencesManager::launched_in_background();
 
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let fake_home = TempTestDir::new("fake_home");
-    let data_dir = fake_home.path().join("app_data");
-    let _home_env = ScopedEnvVar::set("HOME", fake_home.path());
+    #[cfg(target_os = "macos")]
+    {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fake_home = TempTestDir::new("fake_home");
+        let data_dir = fake_home.path().join("app_data");
+        let _home_env = ScopedEnvVar::set("HOME", fake_home.path());
 
-    let manager = PreferencesManager::load(&data_dir).expect("PreferencesManager::load");
-    assert_eq!(manager.get(), AppPreferences::default());
-    manager
-        .set_launch_at_login(true)
-        .expect("write plist under $HOME/Library/LaunchAgents");
-    assert!(
-        fake_home
-            .path()
-            .join("Library/LaunchAgents")
-            .join(LAUNCH_AGENT_PLIST_NAME)
-            .exists()
-    );
+        let manager = PreferencesManager::load(&data_dir).expect("PreferencesManager::load");
+        assert_eq!(manager.get(), AppPreferences::default());
+        manager
+            .set_launch_at_login(true)
+            .expect("write plist under $HOME/Library/LaunchAgents");
+        assert!(
+            fake_home
+                .path()
+                .join("Library/LaunchAgents")
+                .join(LAUNCH_AGENT_PLIST_NAME)
+                .exists()
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use prefs::WINDOWS_RUN_REG_KEY;
+
+        let tmp = TempTestDir::new("win_autostart");
+        let prefs_file = tmp.path().join(PREFERENCES_FILE_NAME);
+        let exe_path = PathBuf::from(r"C:\Program Files\Share File MCP\share-file-mcp.exe");
+        let value_name = format!("ShareFileMCP_Test_{}", std::process::id());
+
+        let manager = PreferencesManager::load_with_windows_registry_value(
+            prefs_file,
+            value_name.clone(),
+            exe_path.clone(),
+        )
+        .expect("load Windows registry PreferencesManager");
+
+        manager
+            .set_launch_at_login(true)
+            .expect("write Windows HKCU Run value");
+        let query = Command::new("reg.exe")
+            .args(["query", WINDOWS_RUN_REG_KEY, "/v", &value_name])
+            .output()
+            .expect("query HKCU Run value");
+        assert!(query.status.success());
+        let query_stdout = String::from_utf8_lossy(&query.stdout);
+        assert!(
+            query_stdout.contains(&format_windows_run_command(&exe_path)),
+            "unexpected registry output: {query_stdout}"
+        );
+
+        manager
+            .set_launch_at_login(false)
+            .expect("delete Windows HKCU Run value");
+        let query_after = Command::new("reg.exe")
+            .args(["query", WINDOWS_RUN_REG_KEY, "/v", &value_name])
+            .output()
+            .expect("query deleted HKCU Run value");
+        assert!(!query_after.status.success());
+
+        // Idempotent disable when value is already absent.
+        manager
+            .set_launch_at_login(false)
+            .expect("idempotent disable Windows HKCU Run value");
+    }
 }
 
 #[test]
@@ -380,26 +436,33 @@ fn dmg_arch_selection_and_file_fixture_update_flow_with_sha256_verification() {
 
     let arm_dmg_name = "Share.File.MCP_0.2.0_aarch64.dmg";
     let x64_dmg_name = "Share.File.MCP_0.2.0_x64.dmg";
-    let arm_bytes = b"fake-aarch64-dmg-binary-payload-v0.2.0";
-    let x64_bytes = b"fake-x86_64-dmg-binary-payload-v0.2.0";
+    let win_setup_name = "Share.File.MCP_0.2.0_x64-setup.exe";
+    let arm_bytes: &[u8] = b"fake-aarch64-dmg-binary-payload-v0.2.0";
+    let x64_bytes: &[u8] = b"fake-x86_64-dmg-binary-payload-v0.2.0";
+    let win_setup_bytes: &[u8] = b"fake-windows-x64-nsis-setup-payload-v0.2.0";
 
     let arm_fixture = fixtures_dir.join(arm_dmg_name);
     let x64_fixture = fixtures_dir.join(x64_dmg_name);
+    let win_setup_fixture = fixtures_dir.join(win_setup_name);
     fs::write(&arm_fixture, arm_bytes).unwrap();
     fs::write(&x64_fixture, x64_bytes).unwrap();
+    fs::write(&win_setup_fixture, win_setup_bytes).unwrap();
 
     let sums_content = format!(
-        "{}  {}\n{}  {}\n",
+        "{}  {}\n{}  {}\n{}  {}\n",
         sha256_hex(arm_bytes),
         arm_dmg_name,
         sha256_hex(x64_bytes),
         x64_dmg_name,
+        sha256_hex(win_setup_bytes),
+        win_setup_name,
     );
     let sums_fixture = fixtures_dir.join("SHA256SUMS.txt");
     fs::write(&sums_fixture, sums_content).unwrap();
 
     let arm_url = Url::from_file_path(&arm_fixture).unwrap().to_string();
     let x64_url = Url::from_file_path(&x64_fixture).unwrap().to_string();
+    let win_setup_url = Url::from_file_path(&win_setup_fixture).unwrap().to_string();
     let sums_url = Url::from_file_path(&sums_fixture).unwrap().to_string();
 
     let release_json = serde_json::json!({
@@ -409,6 +472,7 @@ fn dmg_arch_selection_and_file_fixture_update_flow_with_sha256_verification() {
         "assets": [
             { "name": arm_dmg_name, "browser_download_url": arm_url },
             { "name": x64_dmg_name, "browser_download_url": x64_url },
+            { "name": win_setup_name, "browser_download_url": win_setup_url },
             { "name": "SHA256SUMS.txt", "browser_download_url": sums_url }
         ]
     });
@@ -427,12 +491,14 @@ fn dmg_arch_selection_and_file_fixture_update_flow_with_sha256_verification() {
     assert_eq!(info.current_version, "0.1.0");
     assert_eq!(info.latest_version, "0.2.0");
     assert!(info.release_notes.contains("SHA-256"));
-    let expected_host_dmg = if cfg!(target_arch = "aarch64") {
-        arm_dmg_name
+    let (expected_host_asset, expected_bytes): (&str, &[u8]) = if cfg!(target_os = "windows") {
+        (win_setup_name, win_setup_bytes)
+    } else if cfg!(target_arch = "aarch64") {
+        (arm_dmg_name, arm_bytes)
     } else {
-        x64_dmg_name
+        (x64_dmg_name, x64_bytes)
     };
-    assert_eq!(info.asset_name.as_deref(), Some(expected_host_dmg));
+    assert_eq!(info.asset_name.as_deref(), Some(expected_host_asset));
     assert_eq!(info.sha256_url.as_deref(), Some(sums_url.as_str()));
 
     // Equal version -> has_update == false
@@ -454,20 +520,16 @@ fn dmg_arch_selection_and_file_fixture_update_flow_with_sha256_verification() {
 
     assert!(dl_result.sha256_verified);
     let saved_path = PathBuf::from(&dl_result.file_path);
-    assert_eq!(saved_path, downloads_dir.join(expected_host_dmg));
+    assert_eq!(saved_path, downloads_dir.join(expected_host_asset));
     assert!(saved_path.exists());
-    assert!(!downloads_dir.join(format!("{expected_host_dmg}.part")).exists());
-    let expected_bytes: &[u8] = if cfg!(target_arch = "aarch64") {
-        arm_bytes
-    } else {
-        x64_bytes
-    };
+    assert!(!downloads_dir.join(format!("{expected_host_asset}.part")).exists());
     assert_eq!(fs::read(&saved_path).unwrap(), expected_bytes);
 
-    // 3. Tampered DMG payload MUST be rejected and .part file deleted!
+    // 3. Tampered installer payload MUST be rejected and .part file deleted!
     let tampered_dir = tmp.path().join("downloads_tampered");
-    fs::write(&arm_fixture, b"TAMPERED-MALICIOUS-DMG-CONTENT").unwrap();
-    fs::write(&x64_fixture, b"TAMPERED-MALICIOUS-DMG-CONTENT").unwrap();
+    fs::write(&arm_fixture, b"TAMPERED-MALICIOUS-INSTALLER-CONTENT").unwrap();
+    fs::write(&x64_fixture, b"TAMPERED-MALICIOUS-INSTALLER-CONTENT").unwrap();
+    fs::write(&win_setup_fixture, b"TAMPERED-MALICIOUS-INSTALLER-CONTENT").unwrap();
 
     let tamper_err = download_update(
         info.asset_url.as_deref().unwrap(),
@@ -479,8 +541,8 @@ fn dmg_arch_selection_and_file_fixture_update_flow_with_sha256_verification() {
     .expect_err("tampered payload must fail SHA-256 verification");
 
     assert_eq!(tamper_err, "安装包 SHA-256 校验失败，已取消更新");
-    assert!(!tampered_dir.join(expected_host_dmg).exists());
-    assert!(!tampered_dir.join(format!("{expected_host_dmg}.part")).exists());
+    assert!(!tampered_dir.join(expected_host_asset).exists());
+    assert!(!tampered_dir.join(format!("{expected_host_asset}.part")).exists());
 
     // 4. Download without sha256_url sets sha256_verified = false
     let unverified_dir = tmp.path().join("downloads_unverified");
@@ -541,4 +603,141 @@ fn download_update_enforces_filename_sanitization_and_url_allowlist() {
     )
     .expect_err("file:// must be rejected when disabled");
     assert!(err.contains("不受信任"));
+}
+
+#[test]
+fn windows_proxy_parser_installer_asset_selector_and_autostart_command_formatting() {
+    // 1. Windows HKCU Internet Settings proxy output parsing & injection defense
+    let single_proxy = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+    MigrateProxy    REG_DWORD    0x1
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    127.0.0.1:7897
+    ProxyOverride    REG_SZ    localhost;127.*;<local>
+"#;
+    assert_eq!(
+        parse_windows_reg_proxy_output(single_proxy).as_deref(),
+        Some("http://127.0.0.1:7897")
+    );
+
+    let ipv6_and_socks = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+    ProxyEnable    REG_DWORD    0x00000001
+    ProxyServer    REG_SZ    socks5://[::1]:10808
+"#;
+    assert_eq!(
+        parse_windows_reg_proxy_output(ipv6_and_socks).as_deref(),
+        Some("socks5h://[::1]:10808")
+    );
+
+    let protocol_map = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+    ProxyEnable    REG_DWORD    1
+    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7897;socks=127.0.0.1:7891
+"#;
+    assert_eq!(
+        parse_windows_reg_proxy_output(protocol_map).as_deref(),
+        Some("http://127.0.0.1:7897")
+    );
+
+    let socks_only_map = r#"
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    socks=127.0.0.1:1080
+"#;
+    assert_eq!(
+        parse_windows_reg_proxy_output(socks_only_map).as_deref(),
+        Some("socks5h://127.0.0.1:1080")
+    );
+
+    let disabled_proxy = r#"
+    ProxyEnable    REG_DWORD    0x0
+    ProxyServer    REG_SZ    127.0.0.1:7897
+"#;
+    assert_eq!(parse_windows_reg_proxy_output(disabled_proxy), None);
+
+    for malicious in [
+        "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    -oEvil:7897\n",
+        "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:7897 --config evil\n",
+        "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    user@127.0.0.1:7897\n",
+        "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:0\n",
+        "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:99999\n",
+    ] {
+        assert_eq!(
+            parse_windows_reg_proxy_output(malicious),
+            None,
+            "malicious proxy value must be rejected: {malicious}"
+        );
+    }
+
+    // 2. Cross-platform installer asset selection & filename sanitization
+    let assets = vec![
+        GithubReleaseAsset {
+            name: "SHA256SUMS.txt".into(),
+            browser_download_url: "https://github.com/Cunninger/share_file_mcp/releases/download/v0.2.0/SHA256SUMS.txt".into(),
+        },
+        GithubReleaseAsset {
+            name: "Share.File.MCP_0.2.0_aarch64.dmg".into(),
+            browser_download_url: "https://github.com/Cunninger/share_file_mcp/releases/download/v0.2.0/Share.File.MCP_0.2.0_aarch64.dmg".into(),
+        },
+        GithubReleaseAsset {
+            name: "Share.File.MCP_0.2.0_x64.msi".into(),
+            browser_download_url: "https://github.com/Cunninger/share_file_mcp/releases/download/v0.2.0/Share.File.MCP_0.2.0_x64.msi".into(),
+        },
+        GithubReleaseAsset {
+            name: "Share.File.MCP_0.2.0_x64-setup.exe".into(),
+            browser_download_url: "https://github.com/Cunninger/share_file_mcp/releases/download/v0.2.0/Share.File.MCP_0.2.0_x64-setup.exe".into(),
+        },
+    ];
+
+    assert_eq!(
+        select_installer_asset(&assets, "windows", "x86_64")
+            .unwrap()
+            .name,
+        "Share.File.MCP_0.2.0_x64-setup.exe"
+    );
+    assert_eq!(
+        select_installer_asset(&assets, "macos", "aarch64")
+            .unwrap()
+            .name,
+        "Share.File.MCP_0.2.0_aarch64.dmg"
+    );
+    assert_eq!(select_installer_asset(&assets, "linux", "x86_64"), None);
+
+    assert_eq!(
+        sanitize_installer_asset_name(r"releases\Share.File.MCP_0.2.0_x64-setup.exe").unwrap(),
+        "Share.File.MCP_0.2.0_x64-setup.exe"
+    );
+    assert_eq!(
+        sanitize_installer_asset_name("Share.File.MCP_0.2.0_x64.msi").unwrap(),
+        "Share.File.MCP_0.2.0_x64.msi"
+    );
+    assert_eq!(
+        sanitize_installer_asset_name("Share.File.MCP_0.2.0_aarch64.dmg").unwrap(),
+        "Share.File.MCP_0.2.0_aarch64.dmg"
+    );
+    for invalid in [
+        "",
+        "..",
+        "../Share.File.MCP_0.2.0_x64-setup.exe",
+        "..\\evil.exe",
+        ".exe",
+        ".hidden.exe",
+        "evil.bat",
+        "evil.cmd",
+        "evil.ps1",
+        "evil.exe\0.txt",
+    ] {
+        assert!(
+            sanitize_installer_asset_name(invalid).is_err(),
+            "expected invalid installer filename to fail: {invalid:?}"
+        );
+    }
+
+    // 3. Windows HKCU Run command formatting quotes executable paths with spaces
+    assert_eq!(
+        format_windows_run_command(Path::new(
+            r"C:\Users\Alice\AppData\Local\Programs\Share File MCP\share-file-mcp.exe"
+        )),
+        "\"C:\\Users\\Alice\\AppData\\Local\\Programs\\Share File MCP\\share-file-mcp.exe\" --background"
+    );
 }
