@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs,
     io::{self, Write},
     path::{Component, Path, PathBuf},
@@ -12,41 +13,57 @@ use cap_std::{
 use serde::{Deserialize, Serialize};
 use trash::macos::TrashContextExtMacos;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct SettingsFile {
     authorized_directories: Vec<PathBuf>,
+    #[serde(default)]
+    read_only: bool,
 }
 
 #[derive(Clone)]
 pub struct AuthorizedDirectories {
     settings_path: PathBuf,
-    directories: Arc<Mutex<Vec<PathBuf>>>,
+    settings: Arc<Mutex<SettingsFile>>,
 }
 
 impl AuthorizedDirectories {
     pub fn load(settings_path: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(settings_path.parent().unwrap())?;
-        let directories = match fs::read(&settings_path) {
-            Ok(contents) => serde_json::from_slice::<SettingsFile>(&contents)
-                .map(|settings| settings.authorized_directories)
-                .map_err(io::Error::other)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        let settings = match fs::read(&settings_path) {
+            Ok(contents) => {
+                serde_json::from_slice::<SettingsFile>(&contents).map_err(io::Error::other)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => SettingsFile::default(),
             Err(error) => return Err(error),
         };
 
         Ok(Self {
             settings_path,
-            directories: Arc::new(Mutex::new(directories)),
+            settings: Arc::new(Mutex::new(settings)),
         })
     }
 
     pub fn list(&self) -> Vec<String> {
-        self.directories
+        self.settings
             .lock()
             .unwrap()
+            .authorized_directories
             .iter()
             .map(|path| path.display().to_string())
             .collect()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.settings.lock().unwrap().read_only
+    }
+
+    pub fn set_read_only(&self, read_only: bool) -> io::Result<bool> {
+        let mut settings = self.settings.lock().unwrap();
+        let mut updated = settings.clone();
+        updated.read_only = read_only;
+        self.save(&updated)?;
+        *settings = updated;
+        Ok(read_only)
     }
 
     pub fn add(&self, path: &Path) -> io::Result<Vec<String>> {
@@ -58,31 +75,36 @@ impl AuthorizedDirectories {
             ));
         }
 
-        let mut directories = self.directories.lock().unwrap();
-        if directories.contains(&path) {
-            return Ok(directories
+        let mut settings = self.settings.lock().unwrap();
+        if settings.authorized_directories.contains(&path) {
+            return Ok(settings
+                .authorized_directories
                 .iter()
                 .map(|folder| folder.display().to_string())
                 .collect());
         }
 
-        let mut updated = directories.clone();
-        updated.push(path);
+        let mut updated = settings.clone();
+        updated.authorized_directories.push(path);
         self.save(&updated)?;
-        *directories = updated;
-        Ok(directories
+        *settings = updated;
+        Ok(settings
+            .authorized_directories
             .iter()
             .map(|folder| folder.display().to_string())
             .collect())
     }
 
     pub fn remove(&self, path: &str) -> io::Result<Vec<String>> {
-        let mut directories = self.directories.lock().unwrap();
-        let mut updated = directories.clone();
-        updated.retain(|folder| folder != Path::new(path));
+        let mut settings = self.settings.lock().unwrap();
+        let mut updated = settings.clone();
+        updated
+            .authorized_directories
+            .retain(|folder| folder != Path::new(path));
         self.save(&updated)?;
-        *directories = updated;
-        Ok(directories
+        *settings = updated;
+        Ok(settings
+            .authorized_directories
             .iter()
             .map(|folder| folder.display().to_string())
             .collect())
@@ -133,6 +155,116 @@ impl AuthorizedDirectories {
         root.open_with(relative_path, &options)?.write_all(contents)
     }
 
+    pub fn create_directory(&self, path: &Path) -> io::Result<()> {
+        let (_, root, relative_path) = self.open_root_for(path)?;
+        if relative_path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        root.create_dir_all(relative_path)
+    }
+
+    pub fn copy_file(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        let mut source_file = self.open_file(source)?;
+        if !source_file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source must name a regular file",
+            ));
+        }
+
+        let (_, dest_root, dest_relative) = self.open_root_for(destination)?;
+        if dest_relative.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination must name a file",
+            ));
+        }
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut dest_file = dest_root.open_with(&dest_relative, &options)?;
+        if let Err(error) =
+            io::copy(&mut source_file, &mut dest_file).and_then(|_| dest_file.flush())
+        {
+            drop(dest_file);
+            let _ = dest_root.remove_file(&dest_relative);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn move_path(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        let (src_root_path, src_root, src_relative) = self.open_root_for(source)?;
+        if src_relative.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot move an authorized root directory",
+            ));
+        }
+        let (dest_root_path, dest_root, dest_relative) = self.open_root_for(destination)?;
+        if dest_relative.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination cannot be an authorized root directory",
+            ));
+        }
+
+        let (src_parent_path, src_name) = split_parent_and_name(&src_relative)?;
+        let (dest_parent_path, dest_name) = split_parent_and_name(&dest_relative)?;
+        let src_parent = src_root.open_dir(src_parent_path)?;
+        let dest_parent = dest_root.open_dir(dest_parent_path)?;
+
+        let src_metadata = src_parent.symlink_metadata(src_name)?;
+        match dest_parent.symlink_metadata(dest_name) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+
+        if src_root_path == dest_root_path {
+            return src_parent.rename(src_name, &dest_parent, dest_name);
+        }
+
+        if src_metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cross-root directory move is not supported",
+            ));
+        }
+        if !src_metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cross-root move is only supported for regular files",
+            ));
+        }
+
+        let mut src_file = src_parent.open(src_name)?;
+        if !src_file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cross-root move is only supported for regular files",
+            ));
+        }
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut dest_file = dest_parent.open_with(dest_name, &options)?;
+        if let Err(error) = io::copy(&mut src_file, &mut dest_file).and_then(|_| dest_file.flush())
+        {
+            drop(dest_file);
+            let _ = dest_parent.remove_file(dest_name);
+            return Err(error);
+        }
+        drop(src_file);
+        drop(dest_file);
+        src_parent.remove_file(src_name)
+    }
+
     pub fn remove_file(&self, path: &Path) -> io::Result<()> {
         let (root_path, root, relative_path) = self.open_root_for(path)?;
         if relative_path.as_os_str().is_empty() {
@@ -141,13 +273,7 @@ impl AuthorizedDirectories {
                 "path must name a file",
             ));
         }
-        let parent_path = relative_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let file_name = relative_path
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path must name a file"))?;
+        let (parent_path, file_name) = split_parent_and_name(&relative_path)?;
         let parent = root.open_dir(parent_path)?;
         let file_type = parent.symlink_metadata(file_name)?.file_type();
         if file_type.is_dir() {
@@ -164,11 +290,8 @@ impl AuthorizedDirectories {
             .map_err(io::Error::other)
     }
 
-    fn save(&self, directories: &[PathBuf]) -> io::Result<()> {
-        let settings = SettingsFile {
-            authorized_directories: directories.to_vec(),
-        };
-        let contents = serde_json::to_vec(&settings).map_err(io::Error::other)?;
+    fn save(&self, settings: &SettingsFile) -> io::Result<()> {
+        let contents = serde_json::to_vec(settings).map_err(io::Error::other)?;
         let temporary_path = self.settings_path.with_extension("json.tmp");
         fs::write(&temporary_path, contents)?;
         fs::rename(temporary_path, &self.settings_path)
@@ -182,8 +305,8 @@ impl AuthorizedDirectories {
             ));
         }
 
-        let directories = self.directories.lock().unwrap();
-        for directory in directories.iter() {
+        let settings = self.settings.lock().unwrap();
+        for directory in settings.authorized_directories.iter() {
             let Ok(relative_path) = path.strip_prefix(directory) else {
                 continue;
             };
@@ -211,4 +334,15 @@ impl AuthorizedDirectories {
             "path is outside the authorized folders",
         ))
     }
+}
+
+fn split_parent_and_name(relative_path: &Path) -> io::Result<(&Path, &OsStr)> {
+    let parent_path = relative_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file_name = relative_path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path must name an entry"))?;
+    Ok((parent_path, file_name))
 }
