@@ -35,6 +35,16 @@ pub struct OAuthManager {
     path: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthClientSummary {
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    pub active_sessions: usize,
+    pub last_expires_at: Option<u64>,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct OAuthData {
     #[serde(default)]
@@ -216,6 +226,114 @@ impl OAuthManager {
         data.access_tokens
             .get(token)
             .is_some_and(|grant| grant.expires_at > current_time)
+    }
+
+    pub fn list_clients(&self) -> Vec<OAuthClientSummary> {
+        let mut data = self.data.lock().unwrap();
+        let current_time = now();
+        data.access_tokens
+            .retain(|_, grant| grant.expires_at > current_time);
+        data.refresh_tokens
+            .retain(|_, grant| grant.expires_at > current_time);
+
+        let mut summaries: Vec<OAuthClientSummary> = data
+            .clients
+            .iter()
+            .map(|(client_id, client)| {
+                let mut active_sessions = 0usize;
+                let mut last_expires_at: Option<u64> = None;
+                for grant in data.refresh_tokens.values() {
+                    if grant.client_id == *client_id {
+                        active_sessions += 1;
+                        last_expires_at = Some(
+                            last_expires_at
+                                .map_or(grant.expires_at, |current| current.max(grant.expires_at)),
+                        );
+                    }
+                }
+                OAuthClientSummary {
+                    client_id: client_id.clone(),
+                    client_name: client.name.clone(),
+                    redirect_uris: client.redirect_uris.clone(),
+                    active_sessions,
+                    last_expires_at,
+                }
+            })
+            .collect();
+
+        summaries.sort_by(|left, right| {
+            right
+                .active_sessions
+                .cmp(&left.active_sessions)
+                .then_with(|| left.client_name.cmp(&right.client_name))
+                .then_with(|| left.client_id.cmp(&right.client_id))
+        });
+        summaries
+    }
+
+    pub fn revoke_client(&self, client_id: &str) -> Result<bool, String> {
+        let mut data = self.data.lock().unwrap();
+        let removed_client = data.clients.remove(client_id);
+        let mut removed_refresh = Vec::new();
+        data.refresh_tokens.retain(|hash, grant| {
+            if grant.client_id == client_id {
+                removed_refresh.push((hash.clone(), grant.clone()));
+                false
+            } else {
+                true
+            }
+        });
+
+        let persistent_removed = removed_client.is_some() || !removed_refresh.is_empty();
+        if persistent_removed {
+            if let Err(err) = self.persist(&data) {
+                if let Some(client) = removed_client {
+                    data.clients.insert(client_id.to_owned(), client);
+                }
+                for (hash, grant) in removed_refresh {
+                    data.refresh_tokens.insert(hash, grant);
+                }
+                return Err(err.error_description.to_string());
+            }
+        }
+
+        let access_before = data.access_tokens.len();
+        data.access_tokens
+            .retain(|_, grant| grant.client_id != client_id);
+        let codes_before = data.authorization_codes.len();
+        data.authorization_codes
+            .retain(|_, code| code.request.client_id != client_id);
+        let consents_before = data.pending_consents.len();
+        data.pending_consents
+            .retain(|_, req| req.client_id != client_id);
+
+        let transient_removed = data.access_tokens.len() != access_before
+            || data.authorization_codes.len() != codes_before
+            || data.pending_consents.len() != consents_before;
+
+        Ok(persistent_removed || transient_removed)
+    }
+
+    pub fn revoke_all_clients(&self) -> Result<usize, String> {
+        let mut data = self.data.lock().unwrap();
+        let removed = data.clients.len();
+        let _had_any = removed > 0
+            || !data.refresh_tokens.is_empty()
+            || !data.access_tokens.is_empty()
+            || !data.authorization_codes.is_empty()
+            || !data.pending_consents.is_empty();
+
+        let empty = OAuthData::default();
+        self.persist(&empty)
+            .map_err(|err| err.error_description.to_string())?;
+
+        data.clients.clear();
+        data.refresh_tokens.clear();
+        data.access_tokens.clear();
+        data.authorization_codes.clear();
+        data.pending_consents.clear();
+
+        Ok(removed)
     }
 }
 
@@ -1034,5 +1152,280 @@ mod tests {
         assert!(
             super::extract_client_credentials(&headers, Some("other"), None).is_err()
         );
+    }
+
+    fn sample_registered_client(name: &str) -> super::RegisteredClient {
+        super::RegisteredClient {
+            name: name.to_owned(),
+            secret_hash: None,
+            token_endpoint_auth_method: "none".into(),
+            redirect_uris: vec!["https://oauth-redirect.googleusercontent.com/r/gemini".into()],
+            grant_types: vec!["authorization_code".into(), "refresh_token".into()],
+        }
+    }
+
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "share-file-mcp-oauth-unit-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn list_clients_prunes_expired_grants_counts_sessions_and_sorts_deterministically() {
+        let manager = super::OAuthManager::in_memory();
+        let current = super::now();
+        {
+            let mut data = manager.data.lock().unwrap();
+            data.clients
+                .insert("c-zero-b".into(), sample_registered_client("Beta"));
+            data.clients
+                .insert("c-zero-a2".into(), sample_registered_client("Alpha"));
+            data.clients
+                .insert("c-zero-a1".into(), sample_registered_client("Alpha"));
+            data.clients
+                .insert("c-one".into(), sample_registered_client("Zeta"));
+            data.clients
+                .insert("c-two".into(), sample_registered_client("Gamma"));
+
+            data.refresh_tokens.insert(
+                "r-two-1".into(),
+                super::RefreshGrant {
+                    client_id: "c-two".into(),
+                    scope: "mcp".into(),
+                    expires_at: current + 100,
+                },
+            );
+            data.refresh_tokens.insert(
+                "r-two-2".into(),
+                super::RefreshGrant {
+                    client_id: "c-two".into(),
+                    scope: "mcp".into(),
+                    expires_at: current + 500,
+                },
+            );
+            data.refresh_tokens.insert(
+                "r-one-active".into(),
+                super::RefreshGrant {
+                    client_id: "c-one".into(),
+                    scope: "mcp".into(),
+                    expires_at: current + 250,
+                },
+            );
+            data.refresh_tokens.insert(
+                "r-one-expired".into(),
+                super::RefreshGrant {
+                    client_id: "c-one".into(),
+                    scope: "mcp".into(),
+                    expires_at: current,
+                },
+            );
+            data.refresh_tokens.insert(
+                "r-zero-expired".into(),
+                super::RefreshGrant {
+                    client_id: "c-zero-b".into(),
+                    scope: "mcp".into(),
+                    expires_at: current.saturating_sub(1),
+                },
+            );
+            data.access_tokens.insert(
+                "expired-access".into(),
+                super::AccessGrant {
+                    client_id: "c-one".into(),
+                    refresh_hash: "r-one-expired".into(),
+                    expires_at: current,
+                },
+            );
+            data.access_tokens.insert(
+                "active-access".into(),
+                super::AccessGrant {
+                    client_id: "c-one".into(),
+                    refresh_hash: "r-one-active".into(),
+                    expires_at: current + 60,
+                },
+            );
+        }
+
+        let summaries = manager.list_clients();
+        let ids: Vec<&str> = summaries.iter().map(|item| item.client_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["c-two", "c-one", "c-zero-a1", "c-zero-a2", "c-zero-b"]
+        );
+        assert_eq!(summaries[0].active_sessions, 2);
+        assert_eq!(summaries[0].last_expires_at, Some(current + 500));
+        assert_eq!(summaries[1].active_sessions, 1);
+        assert_eq!(summaries[1].last_expires_at, Some(current + 250));
+        assert_eq!(summaries[2].active_sessions, 0);
+        assert_eq!(summaries[2].last_expires_at, None);
+
+        let serialized = serde_json::to_value(&summaries[0]).unwrap();
+        assert_eq!(serialized["clientId"], "c-two");
+        assert_eq!(serialized["clientName"], "Gamma");
+        assert_eq!(serialized["activeSessions"], 2);
+        assert_eq!(serialized["lastExpiresAt"], current + 500);
+        assert!(serialized["redirectUris"].is_array());
+
+        let data = manager.data.lock().unwrap();
+        assert_eq!(data.refresh_tokens.len(), 3);
+        assert_eq!(data.access_tokens.len(), 1);
+        assert!(data.access_tokens.contains_key("active-access"));
+    }
+
+    #[test]
+    fn revoke_client_removes_persistent_and_transient_state_and_persists_to_disk() {
+        let dir = unique_temp_dir("revoke-one");
+        let manager = super::OAuthManager::load(&dir).unwrap();
+        let current = super::now();
+        {
+            let mut data = manager.data.lock().unwrap();
+            for client_id in ["target-client", "keep-client"] {
+                data.clients
+                    .insert(client_id.into(), sample_registered_client(client_id));
+                data.refresh_tokens.insert(
+                    format!("refresh-{client_id}"),
+                    super::RefreshGrant {
+                        client_id: client_id.into(),
+                        scope: "mcp".into(),
+                        expires_at: current + 3600,
+                    },
+                );
+                data.access_tokens.insert(
+                    format!("access-{client_id}"),
+                    super::AccessGrant {
+                        client_id: client_id.into(),
+                        refresh_hash: format!("refresh-{client_id}"),
+                        expires_at: current + 3600,
+                    },
+                );
+                data.authorization_codes.insert(
+                    format!("code-{client_id}"),
+                    AuthorizationCode {
+                        request: AuthorizationRequest {
+                            client_id: client_id.into(),
+                            redirect_uri:
+                                "https://oauth-redirect.googleusercontent.com/r/gemini".into(),
+                            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+                            state: "state".into(),
+                            scope: "mcp".into(),
+                        },
+                        expires_at: current + 300,
+                    },
+                );
+                data.pending_consents.insert(
+                    format!("consent-{client_id}"),
+                    AuthorizationRequest {
+                        client_id: client_id.into(),
+                        redirect_uri: "https://oauth-redirect.googleusercontent.com/r/gemini"
+                            .into(),
+                        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+                        state: "state".into(),
+                        scope: "mcp".into(),
+                    },
+                );
+            }
+            manager.persist(&data).unwrap();
+        }
+
+        assert!(manager.revoke_client("target-client").unwrap());
+        assert!(!manager.revoke_client("target-client").unwrap());
+        assert!(!manager.validate_access_token("access-target-client"));
+        assert!(manager.validate_access_token("access-keep-client"));
+
+        {
+            let data = manager.data.lock().unwrap();
+            assert!(!data.clients.contains_key("target-client"));
+            assert!(data.clients.contains_key("keep-client"));
+            assert!(!data.refresh_tokens.contains_key("refresh-target-client"));
+            assert!(data.refresh_tokens.contains_key("refresh-keep-client"));
+            assert!(!data.authorization_codes.contains_key("code-target-client"));
+            assert!(data.authorization_codes.contains_key("code-keep-client"));
+            assert!(!data.pending_consents.contains_key("consent-target-client"));
+            assert!(data.pending_consents.contains_key("consent-keep-client"));
+        }
+
+        let reloaded = super::OAuthManager::load(&dir).unwrap();
+        let remaining = reloaded.list_clients();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].client_id, "keep-client");
+        assert_eq!(remaining[0].active_sessions, 1);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn revoke_all_clients_clears_all_state_and_persists() {
+        let dir = unique_temp_dir("revoke-all");
+        let manager = super::OAuthManager::load(&dir).unwrap();
+        let current = super::now();
+        {
+            let mut data = manager.data.lock().unwrap();
+            for client_id in ["client-1", "client-2"] {
+                data.clients
+                    .insert(client_id.into(), sample_registered_client(client_id));
+                data.refresh_tokens.insert(
+                    format!("refresh-{client_id}"),
+                    super::RefreshGrant {
+                        client_id: client_id.into(),
+                        scope: "mcp".into(),
+                        expires_at: current + 3600,
+                    },
+                );
+                data.access_tokens.insert(
+                    format!("access-{client_id}"),
+                    super::AccessGrant {
+                        client_id: client_id.into(),
+                        refresh_hash: format!("refresh-{client_id}"),
+                        expires_at: current + 3600,
+                    },
+                );
+                data.authorization_codes.insert(
+                    format!("code-{client_id}"),
+                    AuthorizationCode {
+                        request: AuthorizationRequest {
+                            client_id: client_id.into(),
+                            redirect_uri:
+                                "https://oauth-redirect.googleusercontent.com/r/gemini".into(),
+                            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+                            state: "state".into(),
+                            scope: "mcp".into(),
+                        },
+                        expires_at: current + 300,
+                    },
+                );
+                data.pending_consents.insert(
+                    format!("consent-{client_id}"),
+                    AuthorizationRequest {
+                        client_id: client_id.into(),
+                        redirect_uri: "https://oauth-redirect.googleusercontent.com/r/gemini"
+                            .into(),
+                        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+                        state: "state".into(),
+                        scope: "mcp".into(),
+                    },
+                );
+            }
+            manager.persist(&data).unwrap();
+        }
+
+        assert_eq!(manager.revoke_all_clients().unwrap(), 2);
+        assert!(manager.list_clients().is_empty());
+        assert!(!manager.validate_access_token("access-client-1"));
+        assert!(!manager.validate_access_token("access-client-2"));
+        {
+            let data = manager.data.lock().unwrap();
+            assert!(data.authorization_codes.is_empty());
+            assert!(data.pending_consents.is_empty());
+        }
+
+        let reloaded = super::OAuthManager::load(&dir).unwrap();
+        assert!(reloaded.list_clients().is_empty());
+        assert_eq!(reloaded.revoke_all_clients().unwrap(), 0);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
