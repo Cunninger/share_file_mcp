@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f5f4f1" />
+    <title>Share File MCP</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">S</span>
+          <span>Share File MCP</span>
+        </div>
+        <span class="local-badge"><span class="status-dot"></span>本机服务</span>
+      </header>
+
+      <section class="intro">
+        <p class="eyebrow">文件访问</p>
+        <h1>选择要分享的文件夹</h1>
+        <p class="intro-copy">AI 只能查看和管理你在这里授权的文件夹。</p>
+      </section>
+
+      <section class="panel folders-panel" aria-labelledby="folders-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="folders-title">已授权文件夹</h2>
+            <p>可以随时移除授权</p>
+          </div>
+          <button class="primary-button" id="add-folder" type="button">
+            <span aria-hidden="true">＋</span> 添加文件夹
+          </button>
+        </div>
+        <ul class="folder-list" id="folder-list" aria-live="polite">
+          <li class="empty-state">正在读取授权列表…</li>
+        </ul>
+      </section>
+
+      <section class="panel key-panel" aria-labelledby="key-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="key-title">远程访问密钥</h2>
+            <p>云端 MCP 客户端连接时使用</p>
+          </div>
+          <button class="icon-button rotate-button" id="rotate-key" type="button">重新生成</button>
+        </div>
+        <div class="key-body">
+          <div class="key-value">
+            <code id="access-key" aria-live="polite">••••••••••••••••••••••••</code>
+            <button class="icon-button" id="toggle-key" type="button">显示</button>
+            <button class="icon-button" id="copy-key" type="button">复制</button>
+          </div>
+          <p class="key-note">重新生成后，旧密钥会立即失效。</p>
+        </div>
+      </section>
+
+      <section class="connection-panel" aria-label="MCP 服务状态">
+        <div class="connection-heading">
+          <span class="connection-icon" aria-hidden="true">↗</span>
+          <span>MCP 服务地址</span>
+          <span class="running-label">运行中</span>
+        </div>
+        <code id="endpoint">正在启动…</code>
+        <p class="connection-note">同一台 Mac 上的客户端可以直接连接此地址。云端 AI 需要使用下面的公网地址。</p>
+      </section>
+
+      <section class="panel tunnel-panel" aria-labelledby="tunnel-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="tunnel-title">远程连接</h2>
+            <p>建立隧道后，云端 MCP 客户端可通过 HTTPS 访问本机服务。</p>
+          </div>
+          <span id="tunnel-status" class="tunnel-status">未连接</span>
+        </div>
+        <div class="tunnel-body">
+          <div class="hosted-connection">
+            <div>
+              <h3>托管通道</h3>
+              <p>localhost.run 提供临时 HTTPS 地址，并能看到转发的文件请求和访问密钥。免费地址可能变化。</p>
+            </div>
+            <button class="primary-button" id="start-hosted-tunnel" type="button">连接</button>
+          </div>
+
+          <details class="self-hosted">
+            <summary>使用自己的服务器和域名</summary>
+            <p class="form-note">域名的 DNS 需指向服务器，服务器需开放 SSH、HTTP 和 HTTPS 端口，并允许 SSH 远程转发。Mac 使用系统 SSH 密钥或 SSH Agent 登录。</p>
+            <form id="self-hosted-form">
+              <label>SSH 服务器地址<input id="ssh-host" name="ssh-host" autocomplete="url" placeholder="server.example.com" required /></label>
+              <label>SSH 用户名<input id="ssh-user" name="ssh-user" autocomplete="username" placeholder="ubuntu" required /></label>
+              <div class="form-row">
+                <label>SSH 端口<input id="ssh-port" name="ssh-port" type="number" min="1" max="65535" value="22" required /></label>
+                <label>服务器回环端口<input id="remote-port" name="remote-port" type="number" min="1024" max="65535" value="18273" required /></label>
+              </div>
+              <label>HTTPS 域名<input id="public-domain" name="public-domain" autocomplete="url" placeholder="files.example.com" required /></label>
+              <p class="form-note">将下面这段内容加入服务器的 Caddy 配置，并重新加载 Caddy。</p>
+              <pre class="caddy-config"><code id="caddy-config">files.example.com {
+    reverse_proxy 127.0.0.1:18273
+}</code></pre>
+              <p class="form-note">首次连接时，应用会记录服务器 SSH 指纹。连接前请确认服务器地址正确。</p>
+              <button class="primary-button" type="submit">连接自备服务器</button>
+            </form>
+          </details>
+
+          <div id="remote-address" class="remote-address" hidden>
+            <code id="remote-endpoint"></code>
+            <button class="icon-button" id="copy-remote-endpoint" type="button">复制</button>
+            <button class="icon-button" id="stop-tunnel" type="button">断开</button>
+          </div>
+          <p id="tunnel-error" class="tunnel-error" role="status"></p>
+        </div>
+      </section>
+
+      <footer class="app-footer">
+        <span id="message" role="status">正在连接本机服务…</span>
+        <span>权限保存在此 Mac 上</span>
+      </footer>
+    </main>
+  </body>
+</html>

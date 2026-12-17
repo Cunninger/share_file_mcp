@@ -1,0 +1,815 @@
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Form, Json,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::random;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use url::Url;
+
+const ACCESS_TOKEN_LIFETIME: u64 = 3600;
+const REFRESH_TOKEN_LIFETIME: u64 = 10 * 365 * 24 * 60 * 60;
+const AUTHORIZATION_CODE_LIFETIME: u64 = 300;
+const OAUTH_DATABASE: &str = "oauth.json";
+
+#[derive(Clone)]
+pub struct OAuthManager {
+    data: Arc<Mutex<OAuthData>>,
+    path: Option<PathBuf>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct OAuthData {
+    #[serde(default)]
+    clients: HashMap<String, RegisteredClient>,
+    #[serde(default)]
+    refresh_tokens: HashMap<String, RefreshGrant>,
+    #[serde(skip)]
+    authorization_codes: HashMap<String, AuthorizationCode>,
+    #[serde(skip)]
+    pending_consents: HashMap<String, AuthorizationRequest>,
+    #[serde(skip)]
+    access_tokens: HashMap<String, AccessGrant>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct RegisteredClient {
+    name: String,
+    secret_hash: Option<String>,
+    token_endpoint_auth_method: String,
+    redirect_uris: Vec<String>,
+    grant_types: Vec<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct RefreshGrant {
+    client_id: String,
+    scope: String,
+    expires_at: u64,
+}
+
+#[derive(Clone)]
+struct AuthorizationRequest {
+    client_id: String,
+    redirect_uri: String,
+    code_challenge: String,
+    state: String,
+    scope: String,
+}
+
+struct AuthorizationCode {
+    request: AuthorizationRequest,
+    expires_at: u64,
+}
+
+struct AccessGrant {
+    client_id: String,
+    refresh_hash: String,
+    expires_at: u64,
+}
+
+#[derive(Deserialize)]
+pub struct RegistrationRequest {
+    redirect_uris: Vec<String>,
+    client_name: Option<String>,
+    grant_types: Option<Vec<String>>,
+    response_types: Option<Vec<String>>,
+    token_endpoint_auth_method: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RegistrationResponse {
+    client_id: String,
+    client_id_issued_at: u64,
+    client_secret: Option<String>,
+    client_secret_expires_at: u64,
+    redirect_uris: Vec<String>,
+    grant_types: Vec<String>,
+    response_types: Vec<String>,
+    token_endpoint_auth_method: String,
+    client_name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct OAuthError {
+    error: &'static str,
+    error_description: &'static str,
+}
+
+#[derive(Deserialize)]
+pub struct AuthorizeQuery {
+    response_type: String,
+    client_id: String,
+    redirect_uri: String,
+    state: String,
+    code_challenge: String,
+    code_challenge_method: String,
+    scope: Option<String>,
+    resource: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ConsentForm {
+    consent_id: String,
+    decision: String,
+}
+
+#[derive(Deserialize)]
+pub struct TokenForm {
+    grant_type: String,
+    client_id: String,
+    client_secret: Option<String>,
+    code: Option<String>,
+    redirect_uri: Option<String>,
+    code_verifier: Option<String>,
+    refresh_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RevokeForm {
+    client_id: String,
+    client_secret: Option<String>,
+    token: String,
+}
+
+impl OAuthManager {
+    pub fn load(data_dir: &Path) -> std::io::Result<Self> {
+        fs::create_dir_all(data_dir)?;
+        let path = data_dir.join(OAUTH_DATABASE);
+        let data = match fs::read(&path) {
+            Ok(contents) => serde_json::from_slice(&contents).map_err(std::io::Error::other)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => OAuthData::default(),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            data: Arc::new(Mutex::new(data)),
+            path: Some(path),
+        })
+    }
+
+    pub fn in_memory() -> Self {
+        Self {
+            data: Arc::new(Mutex::new(OAuthData::default())),
+            path: None,
+        }
+    }
+
+    fn persist(&self, data: &OAuthData) -> Result<(), OAuthError> {
+        let Some(path) = self.path.as_ref() else {
+            return Ok(());
+        };
+        let temporary_path = path.with_extension("json.tmp");
+        let serialized = serde_json::to_vec(data)
+            .map_err(|_| oauth_error("server_error", "Could not save OAuth data"))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temporary_path)
+            .map_err(|_| oauth_error("server_error", "Could not save OAuth data"))?;
+        file.write_all(&serialized)
+            .map_err(|_| oauth_error("server_error", "Could not save OAuth data"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| oauth_error("server_error", "Could not protect OAuth data"))?;
+        }
+        fs::rename(temporary_path, path)
+            .map_err(|_| oauth_error("server_error", "Could not save OAuth data"))
+    }
+
+    pub fn validate_access_token(&self, token: &str) -> bool {
+        let mut data = self.data.lock().unwrap();
+        let current_time = now();
+        data.access_tokens
+            .retain(|_, grant| grant.expires_at > current_time);
+        data.access_tokens
+            .get(token)
+            .is_some_and(|grant| grant.expires_at > current_time)
+    }
+}
+
+pub async fn metadata(headers: HeaderMap) -> Response {
+    let Ok(issuer) = issuer(&headers) else {
+        return oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Host header is required",
+        );
+    };
+    Json(json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/oauth/authorize"),
+        "token_endpoint": format!("{issuer}/oauth/token"),
+        "registration_endpoint": format!("{issuer}/oauth/register"),
+        "revocation_endpoint": format!("{issuer}/oauth/revoke"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["client_secret_post", "none"],
+        "revocation_endpoint_auth_methods_supported": ["client_secret_post", "none"],
+        "code_challenge_methods_supported": ["S256"],
+        "scopes_supported": ["mcp"]
+    }))
+    .into_response()
+}
+
+pub async fn protected_resource_metadata(headers: HeaderMap) -> Response {
+    let Ok(issuer) = issuer(&headers) else {
+        return oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Host header is required",
+        );
+    };
+    Json(json!({
+        "resource": format!("{issuer}/mcp"),
+        "authorization_servers": [issuer],
+        "scopes_supported": ["mcp"],
+        "bearer_methods_supported": ["header"]
+    }))
+    .into_response()
+}
+
+pub async fn register(
+    State(manager): State<OAuthManager>,
+    Json(request): Json<RegistrationRequest>,
+) -> Response {
+    if request.redirect_uris.is_empty()
+        || request
+            .redirect_uris
+            .iter()
+            .any(|redirect| !is_google_redirect(redirect))
+        || request
+            .response_types
+            .as_ref()
+            .is_some_and(|types| !types.iter().any(|value| value == "code"))
+        || request
+            .grant_types
+            .as_ref()
+            .is_some_and(|types| !types.iter().any(|value| value == "authorization_code"))
+    {
+        return oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_metadata",
+            "Redirect URI or grant type is not supported",
+        );
+    }
+    let auth_method = request
+        .token_endpoint_auth_method
+        .unwrap_or_else(|| "client_secret_post".into());
+    if !matches!(auth_method.as_str(), "client_secret_post" | "none") {
+        return oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_metadata",
+            "Token endpoint authentication method is not supported",
+        );
+    }
+    let client_id = random_token();
+    let client_secret = (auth_method == "client_secret_post").then(random_token);
+    let client_name = request
+        .client_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "MCP client".into());
+    let client = RegisteredClient {
+        name: client_name.clone(),
+        secret_hash: client_secret.as_deref().map(token_hash),
+        token_endpoint_auth_method: auth_method.clone(),
+        redirect_uris: request.redirect_uris.clone(),
+        grant_types: vec!["authorization_code".into(), "refresh_token".into()],
+    };
+    let mut data = manager.data.lock().unwrap();
+    data.clients.insert(client_id.clone(), client);
+    if let Err(error) = manager.persist(&data) {
+        data.clients.remove(&client_id);
+        return oauth_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.error,
+            error.error_description,
+        );
+    }
+    (
+        StatusCode::CREATED,
+        Json(RegistrationResponse {
+            client_id,
+            client_id_issued_at: now(),
+            client_secret,
+            client_secret_expires_at: 0,
+            redirect_uris: request.redirect_uris,
+            grant_types: vec!["authorization_code".into(), "refresh_token".into()],
+            response_types: vec!["code".into()],
+            token_endpoint_auth_method: auth_method,
+            client_name,
+        }),
+    )
+        .into_response()
+}
+
+pub async fn authorize_get(
+    State(manager): State<OAuthManager>,
+    headers: HeaderMap,
+    Query(request): Query<AuthorizeQuery>,
+) -> Response {
+    let client_name = {
+        let data = manager.data.lock().unwrap();
+        data.clients.get(&request.client_id).and_then(|client| {
+            (client.redirect_uris.contains(&request.redirect_uri)
+                && client
+                    .grant_types
+                    .iter()
+                    .any(|grant| grant == "authorization_code"))
+            .then(|| client.name.clone())
+        })
+    };
+    let Some(client_name) = client_name else {
+        return oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_client",
+            "OAuth client or redirect URI is not registered",
+        );
+    };
+    let Ok(issuer) = issuer(&headers) else {
+        return oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Host header is required",
+        );
+    };
+    let resource = request.resource.as_deref();
+    if request.response_type != "code"
+        || request.code_challenge_method != "S256"
+        || !valid_pkce_challenge(&request.code_challenge)
+        || request.state.is_empty()
+        || request.state.len() > 1024
+        || request
+            .scope
+            .as_deref()
+            .is_some_and(|scope| scope.split_whitespace().any(|value| value != "mcp"))
+        || resource.is_some_and(|value| value != format!("{issuer}/mcp"))
+    {
+        return oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "OAuth request must use response_type=code and PKCE S256",
+        );
+    }
+    let scope = request
+        .scope
+        .filter(|scope| !scope.is_empty())
+        .unwrap_or_else(|| "mcp".into());
+    let consent_id = random_token();
+    manager.data.lock().unwrap().pending_consents.insert(
+        consent_id.clone(),
+        AuthorizationRequest {
+            client_id: request.client_id,
+            redirect_uri: request.redirect_uri,
+            code_challenge: request.code_challenge,
+            state: request.state,
+            scope,
+        },
+    );
+    (
+        [
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        Html(consent_page(&client_name, &consent_id)),
+    )
+        .into_response()
+}
+
+pub async fn authorize_post(
+    State(manager): State<OAuthManager>,
+    Form(form): Form<ConsentForm>,
+) -> Response {
+    let Some(request) = manager
+        .data
+        .lock()
+        .unwrap()
+        .pending_consents
+        .remove(&form.consent_id)
+    else {
+        return oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Authorization request expired",
+        );
+    };
+    let mut callback = match Url::parse(&request.redirect_uri) {
+        Ok(callback) => callback,
+        Err(_) => {
+            return oauth_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Invalid redirect URI",
+            );
+        }
+    };
+    if form.decision != "approve" {
+        callback
+            .query_pairs_mut()
+            .append_pair("error", "access_denied")
+            .append_pair("state", &request.state);
+        return Redirect::to(callback.as_str()).into_response();
+    }
+    let code = random_token();
+    manager.data.lock().unwrap().authorization_codes.insert(
+        code.clone(),
+        AuthorizationCode {
+            request: request.clone(),
+            expires_at: now() + AUTHORIZATION_CODE_LIFETIME,
+        },
+    );
+    callback
+        .query_pairs_mut()
+        .append_pair("code", &code)
+        .append_pair("state", &request.state);
+    Redirect::to(callback.as_str()).into_response()
+}
+
+pub async fn token(State(manager): State<OAuthManager>, Form(form): Form<TokenForm>) -> Response {
+    let mut data = manager.data.lock().unwrap();
+    let Some(client) = data.clients.get(&form.client_id) else {
+        return token_error("invalid_client", "OAuth client is not registered");
+    };
+    if !client_authenticated(client, form.client_secret.as_deref()) {
+        return token_error("invalid_client", "OAuth client authentication failed");
+    }
+    let result = match form.grant_type.as_str() {
+        "authorization_code" => exchange_code(&mut data, &form),
+        "refresh_token" => refresh_tokens(&mut data, &form),
+        _ => Err(oauth_error(
+            "unsupported_grant_type",
+            "Grant type is not supported",
+        )),
+    };
+    match result {
+        Ok(response) => match manager.persist(&data) {
+            Ok(()) => Json(response).into_response(),
+            Err(error) => oauth_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.error,
+                error.error_description,
+            ),
+        },
+        Err(error) => token_error(error.error, error.error_description),
+    }
+}
+
+pub async fn revoke(State(manager): State<OAuthManager>, Form(form): Form<RevokeForm>) -> Response {
+    let mut data = manager.data.lock().unwrap();
+    let Some(client) = data.clients.get(&form.client_id) else {
+        return StatusCode::OK.into_response();
+    };
+    if !client_authenticated(client, form.client_secret.as_deref()) {
+        return StatusCode::OK.into_response();
+    }
+    let hash = token_hash(&form.token);
+    if data
+        .refresh_tokens
+        .get(&hash)
+        .is_some_and(|grant| grant.client_id == form.client_id)
+    {
+        data.refresh_tokens.remove(&hash);
+        data.access_tokens
+            .retain(|_, grant| grant.refresh_hash != hash);
+    }
+    if data
+        .access_tokens
+        .get(&form.token)
+        .is_some_and(|grant| grant.client_id == form.client_id)
+    {
+        data.access_tokens.remove(&form.token);
+    }
+    if let Err(error) = manager.persist(&data) {
+        return oauth_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.error,
+            error.error_description,
+        );
+    }
+    StatusCode::OK.into_response()
+}
+
+fn exchange_code(data: &mut OAuthData, form: &TokenForm) -> Result<Value, OAuthError> {
+    let code = form.code.as_ref().ok_or(oauth_error(
+        "invalid_grant",
+        "Authorization code is required",
+    ))?;
+    let grant = data.authorization_codes.get(code).ok_or(oauth_error(
+        "invalid_grant",
+        "Authorization code is invalid or expired",
+    ))?;
+    let authorization_request = grant.request.clone();
+    let code_expires_at = grant.expires_at;
+    let code_verifier = form.code_verifier.as_deref().ok_or(oauth_error(
+        "invalid_grant",
+        "PKCE code_verifier is required",
+    ))?;
+    if code_expires_at <= now()
+        || authorization_request.client_id != form.client_id
+        || authorization_request.redirect_uri != form.redirect_uri.as_deref().unwrap_or_default()
+        || !valid_pkce_verifier(code_verifier)
+        || !bool::from(
+            code_challenge(code_verifier)
+                .as_bytes()
+                .ct_eq(authorization_request.code_challenge.as_bytes()),
+        )
+    {
+        return Err(oauth_error(
+            "invalid_grant",
+            "Authorization code or PKCE verifier is invalid",
+        ));
+    }
+    let refresh = random_token();
+    let refresh_hash = token_hash(&refresh);
+    let access = random_token();
+    let expires_at = now() + ACCESS_TOKEN_LIFETIME;
+    data.authorization_codes.remove(code);
+    data.refresh_tokens.insert(
+        refresh_hash.clone(),
+        RefreshGrant {
+            client_id: form.client_id.clone(),
+            scope: authorization_request.scope.clone(),
+            expires_at: now() + REFRESH_TOKEN_LIFETIME,
+        },
+    );
+    data.access_tokens.insert(
+        access.clone(),
+        AccessGrant {
+            client_id: form.client_id.clone(),
+            refresh_hash,
+            expires_at,
+        },
+    );
+    Ok(token_response(
+        access,
+        refresh,
+        expires_at,
+        &authorization_request.scope,
+    ))
+}
+
+fn refresh_tokens(data: &mut OAuthData, form: &TokenForm) -> Result<Value, OAuthError> {
+    let refresh = form
+        .refresh_token
+        .as_ref()
+        .ok_or(oauth_error("invalid_grant", "Refresh token is required"))?;
+    let hash = token_hash(refresh);
+    let grant = data
+        .refresh_tokens
+        .get_mut(&hash)
+        .ok_or(oauth_error("invalid_grant", "Refresh token is invalid"))?;
+    if grant.client_id != form.client_id || grant.expires_at <= now() {
+        return Err(oauth_error(
+            "invalid_grant",
+            "Refresh token is invalid or expired",
+        ));
+    }
+    grant.expires_at = now() + REFRESH_TOKEN_LIFETIME;
+    let scope = grant.scope.clone();
+    let access = random_token();
+    let expires_at = now() + ACCESS_TOKEN_LIFETIME;
+    data.access_tokens.insert(
+        access.clone(),
+        AccessGrant {
+            client_id: form.client_id.clone(),
+            refresh_hash: hash,
+            expires_at,
+        },
+    );
+    Ok(token_response(access, refresh.clone(), expires_at, &scope))
+}
+
+fn token_response(access: String, refresh: String, expires_at: u64, scope: &str) -> Value {
+    json!({
+        "access_token": access,
+        "token_type": "Bearer",
+        "expires_in": expires_at.saturating_sub(now()),
+        "refresh_token": refresh,
+        "scope": scope
+    })
+}
+
+fn client_authenticated(client: &RegisteredClient, supplied_secret: Option<&str>) -> bool {
+    match (&client.secret_hash, supplied_secret) {
+        (None, None) if client.token_endpoint_auth_method == "none" => true,
+        (Some(expected), Some(supplied)) => {
+            bool::from(expected.as_bytes().ct_eq(token_hash(supplied).as_bytes()))
+        }
+        _ => false,
+    }
+}
+
+fn is_google_redirect(value: &str) -> bool {
+    let Ok(uri) = Url::parse(value) else {
+        return false;
+    };
+    let host = uri.host_str().unwrap_or_default();
+    uri.scheme() == "https"
+        && uri.username().is_empty()
+        && uri.password().is_none()
+        && uri.fragment().is_none()
+        && matches!(
+            host,
+            "oauth-redirect.googleusercontent.com"
+                | "oauth-redirect-sandbox.googleusercontent.com"
+                | "oauth-redirect-test.googleusercontent.com"
+        )
+        && ["/r/", "/a/"]
+            .iter()
+            .any(|prefix| uri.path().starts_with(prefix) && uri.path().len() > prefix.len())
+}
+
+fn valid_pkce_challenge(value: &str) -> bool {
+    value.len() == 43
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn valid_pkce_verifier(value: &str) -> bool {
+    (43..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'))
+}
+
+fn code_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+fn issuer(headers: &HeaderMap) -> Result<String, ()> {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(())?;
+    let authority = host.parse::<axum::http::uri::Authority>().map_err(|_| ())?;
+    let hostname = authority.host();
+    let scheme = if matches!(hostname, "localhost" | "127.0.0.1" | "::1") {
+        "http"
+    } else {
+        "https"
+    };
+    Ok(format!("{scheme}://{authority}"))
+}
+
+fn consent_page(client_name: &str, consent_id: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>授权访问本机文件</title><style>body{{font:16px -apple-system,BlinkMacSystemFont,sans-serif;background:#f5f4f1;color:#24231f;margin:0;padding:48px 20px}}main{{max-width:520px;margin:auto;background:white;border:1px solid #e4e1da;padding:28px}}h1{{font-size:24px}}p{{line-height:1.6;color:#555}}button{{font:inherit;padding:12px 18px;border:1px solid #c99a34;background:#d9a83e;cursor:pointer}}.cancel{{background:white;border-color:#ddd;margin-left:8px}}</style><main><h1>允许访问已授权文件夹？</h1><p><strong>{}</strong> 请求通过 Share File MCP 使用你已授权文件夹中的文件。</p><p>允许读取和搜索文件、创建和修改文件，以及将文件移入废纸篓。</p><form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"consent_id\" value=\"{}\"><button name=\"decision\" value=\"approve\">允许</button><button class=\"cancel\" name=\"decision\" value=\"deny\">拒绝</button></form></main></html>",
+        escape_html(client_name),
+        escape_html(consent_id)
+    )
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn random_token() -> String {
+    URL_SAFE_NO_PAD.encode(random::<[u8; 32]>())
+}
+
+fn token_hash(token: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn oauth_error(error: &'static str, description: &'static str) -> OAuthError {
+    OAuthError {
+        error,
+        error_description: description,
+    }
+}
+
+fn oauth_error_response(
+    status: StatusCode,
+    error: &'static str,
+    description: &'static str,
+) -> Response {
+    (status, Json(oauth_error(error, description))).into_response()
+}
+
+fn token_error(error: &'static str, description: &'static str) -> Response {
+    oauth_error_response(StatusCode::BAD_REQUEST, error, description)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AuthorizationCode, AuthorizationRequest, OAuthData, TokenForm, code_challenge,
+        exchange_code, is_google_redirect, refresh_tokens, token_hash, valid_pkce_verifier,
+    };
+    use std::collections::HashMap;
+
+    #[test]
+    fn accepts_only_google_authorization_callback_urls() {
+        assert!(is_google_redirect(
+            "https://oauth-redirect.googleusercontent.com/r/gemini"
+        ));
+        assert!(is_google_redirect(
+            "https://oauth-redirect-sandbox.googleusercontent.com/a/test"
+        ));
+        assert!(!is_google_redirect("https://attacker.example/r/gemini"));
+        assert!(!is_google_redirect(
+            "https://oauth-redirect.googleusercontent.com.attacker.example/r/gemini"
+        ));
+        assert!(!is_google_redirect(
+            "https://oauth-redirect.googleusercontent.com/callback"
+        ));
+    }
+
+    #[test]
+    fn computes_pkce_s256_challenges_and_checks_verifiers() {
+        assert!(valid_pkce_verifier(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012"
+        ));
+        assert!(!valid_pkce_verifier("short"));
+        assert_eq!(
+            code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn authorization_code_exchange_and_refresh_keep_the_persistent_token() {
+        let client_id = "gemini-client";
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let code = "single-use-code";
+        let mut data = OAuthData {
+            clients: HashMap::new(),
+            refresh_tokens: HashMap::new(),
+            authorization_codes: HashMap::from([(
+                code.into(),
+                AuthorizationCode {
+                    request: AuthorizationRequest {
+                        client_id: client_id.into(),
+                        redirect_uri: "https://oauth-redirect.googleusercontent.com/r/gemini"
+                            .into(),
+                        code_challenge: code_challenge(verifier),
+                        state: "state".into(),
+                        scope: "mcp".into(),
+                    },
+                    expires_at: super::now() + 60,
+                },
+            )]),
+            pending_consents: HashMap::new(),
+            access_tokens: HashMap::new(),
+        };
+        let exchange_form = TokenForm {
+            grant_type: "authorization_code".into(),
+            client_id: client_id.into(),
+            client_secret: None,
+            code: Some(code.into()),
+            redirect_uri: Some("https://oauth-redirect.googleusercontent.com/r/gemini".into()),
+            code_verifier: Some(verifier.into()),
+            refresh_token: None,
+        };
+
+        let first_response = exchange_code(&mut data, &exchange_form).unwrap();
+        let returned_refresh_token = first_response["refresh_token"].as_str().unwrap();
+        assert!(data.authorization_codes.is_empty());
+        let issued_refresh_token = returned_refresh_token.to_owned();
+        let refresh_form = TokenForm {
+            grant_type: "refresh_token".into(),
+            client_id: client_id.into(),
+            client_secret: None,
+            code: None,
+            redirect_uri: None,
+            code_verifier: None,
+            refresh_token: Some(issued_refresh_token.clone()),
+        };
+
+        let refreshed = refresh_tokens(&mut data, &refresh_form).unwrap();
+        assert_eq!(refreshed["refresh_token"], issued_refresh_token);
+        assert!(
+            data.refresh_tokens
+                .contains_key(&token_hash(&issued_refresh_token))
+        );
+    }
+}
