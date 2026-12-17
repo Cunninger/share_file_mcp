@@ -25,7 +25,7 @@
 
 ### MCP 服务通过 Streamable HTTP 提供
 
-云端客户端通过 MCP 的 Streamable HTTP 连接本机服务。服务只监听本机回环地址，远程流量经选定的隧道入口转发。Rust MCP SDK 使用官方 `rmcp` crate，版本固定为 `3.15.0`。该版本提供 Streamable HTTP 服务端与客户端传输，以及工具定义宏；项目通过本地客户端和示例工具调用验证了端到端流程。
+云端客户端通过 MCP 的 Streamable HTTP 连接本机服务。服务只监听本机回环地址，远程流量经选定的隧道入口转发。Rust MCP SDK 使用官方 `rmcp` crate，版本固定为 `3.15.0`。服务采用无状态 JSON 响应模式（关闭 `legacy_session_mode` 与 `sse_retry`，开启 `json_response`），对 `initialize`、`tools/list` 和 `tools/call` 直接返回 `application/json`，避免 `rmcp 3.15.0` 默认发送的 SEP-1699 空 `data:` SSE 预热帧导致未实现该扩展的云端客户端（如 Gemini Connected Apps）JSON 解析失败，同时避免跨请求或隧道重连时丢失内存会话。
 
 ### Rust 后端作为唯一文件权限边界
 
@@ -37,7 +37,7 @@
 
 ### 通过 SSH 反向转发支持两种隧道来源
 
-本机 MCP 服务继续只监听回环地址。托管方式使用 localhost.run 提供的 HTTPS 转发，macOS 自带的 OpenSSH 通过反向端口转发连接服务，应用固定校验其 ED25519 主机指纹。免费临时域名会变化，断开重连后用户需更新云端 MCP 配置。该服务在边缘节点终止 HTTPS，再通过 SSH 加密连接转发到 Mac。
+本机 MCP 服务继续只监听回环地址。托管方式使用 localhost.run 提供的 HTTPS 转发，macOS 自带的 OpenSSH 通过反向端口转发连接服务，应用固定校验其 ED25519 主机指纹。后台读取线程在首次握手后继续监听 SSH 输出流，一旦托管服务在线轮换临时域名，立即同步更新 `RemoteHostAllowlist` 与当前展示的远程端点地址。免费临时域名轮换或断开重连后，用户仍需更新云端 MCP 配置。该服务在边缘节点终止 HTTPS，再通过 SSH 加密连接转发到 Mac。
 
 自备服务器方式使用系统 OpenSSH 建立仅绑定远端回环地址的反向端口转发。用户在服务器上用 Caddy 将自己的 HTTPS 域名反向代理到该远端端口。服务器需允许 SSH 反向转发，并能从互联网接收 SSH、HTTP 和 HTTPS 流量。应用使用系统 SSH 密钥或 SSH Agent 鉴权，不保存服务器密码或私钥。
 
@@ -45,9 +45,9 @@
 
 ### 使用 OAuth 兼容 Gemini Connected Apps
 
-应用保留现有 Bearer 密钥方式，并为 Gemini 提供 OAuth 2.1 授权码流程。服务发布 OAuth 授权服务器发现元数据和动态客户端注册端点，只允许 Gemini 官方回调地址注册。授权码必须绑定 PKCE S256 挑战、客户端、回调地址和有效期。OAuth 端点与 MCP 路径通过同一个隧道主机提供。
+应用保留现有 Bearer 密钥方式，并为 Gemini 提供 OAuth 2.1 授权码流程。服务同时在 `/.well-known/oauth-protected-resource/mcp`（路径级，RFC 9728）与 `/.well-known/oauth-protected-resource`（根路径兼容）发布受保护资源元数据，并在 `/mcp` 未鉴权 `401` 的 `WWW-Authenticate` 头中指向路径级元数据；同时发布 OAuth 授权服务器发现元数据和动态客户端注册端点，只允许 Gemini 官方回调地址注册。动态注册按 RFC 7591 默认使用 `client_secret_basic`，令牌与撤销端点同时支持 `client_secret_basic`、`client_secret_post` 和 `none`，公共客户端（`none`）注册响应省略 `client_secret` 与 `client_secret_expires_at` 字段。授权码必须绑定 PKCE S256 挑战、客户端、回调地址和有效期。OAuth 端点与 MCP 路径通过同一个隧道主机提供。
 
-授权页由本机应用服务生成。用户明确批准后，服务发放短期不透明访问令牌和长期刷新令牌。客户端刷新访问令牌时保留相同的刷新令牌以支持持久连接。动态客户端和刷新令牌摘要保存在应用数据目录，授权码和访问令牌仅在内存中保存。解除连接会撤销关联令牌。
+授权页由本机应用服务生成。用户明确批准后，服务发放短期不透明访问令牌和长期刷新令牌。客户端刷新访问令牌时保留相同的刷新令牌以支持持久连接。动态客户端和刷新令牌摘要保存在应用数据目录，授权码和访问令牌仅在内存中保存。解除连接会撤销关联令牌。为便于排查远程握手失败，服务在应用数据目录写入大小受限、权限 `0600` 的脱敏请求日志（`requests.log`），仅记录时间戳、HTTP 方法、请求路径和响应状态码，不记录查询参数、请求头、授权码、令牌或密钥。
 
 ## 风险与取舍
 

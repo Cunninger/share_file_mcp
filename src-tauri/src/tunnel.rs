@@ -48,6 +48,7 @@ impl Default for SelfHostedTunnelConfig {
 
 #[derive(Default)]
 struct TunnelState {
+    generation: u64,
     child: Option<Child>,
     provider: Option<String>,
     endpoint: Option<String>,
@@ -161,7 +162,7 @@ impl TunnelManager {
                 format!("127.0.0.1:{remote_port}:127.0.0.1:{}", self.local_port),
                 format!("{ssh_user}@{ssh_host}"),
             ],
-            |line| {
+            move |line| {
                 line.strip_prefix("debug1: remote forward success for: ")
                     .filter(|mapping| *mapping == forwarding)
                     .map(|_| endpoint.clone())
@@ -193,7 +194,14 @@ impl TunnelManager {
     pub fn stop(&self) -> TunnelStatus {
         let mut state = self.state.lock().unwrap();
         self.allowed_hosts.clear();
-        *state = TunnelState::default();
+        let generation = state.generation.wrapping_add(1);
+        *state = TunnelState {
+            generation,
+            child: None,
+            provider: None,
+            endpoint: None,
+            error: None,
+        };
         TunnelStatus {
             connected: false,
             provider: None,
@@ -236,7 +244,14 @@ impl TunnelManager {
             }
         }
         self.allowed_hosts.clear();
-        *state = TunnelState::default();
+        let generation = state.generation.wrapping_add(1);
+        *state = TunnelState {
+            generation,
+            child: None,
+            provider: None,
+            endpoint: None,
+            error: None,
+        };
         Ok(state)
     }
 
@@ -245,8 +260,10 @@ impl TunnelManager {
         state: &mut TunnelState,
         provider: &str,
         arguments: Vec<String>,
-        endpoint_from_line: impl Fn(&str) -> Option<String>,
+        endpoint_from_line: impl Fn(&str) -> Option<String> + Send + 'static,
     ) -> Result<TunnelStatus, String> {
+        let generation = state.generation.wrapping_add(1);
+        state.generation = generation;
         let (reader, writer) = pipe().map_err(|error| error.to_string())?;
         let mut child = Command::new("/usr/bin/ssh")
             .args([
@@ -276,10 +293,27 @@ impl TunnelManager {
             .stderr(writer)
             .spawn()
             .map_err(|error| format!("无法启动系统 SSH：{error}"))?;
-        let (sender, receiver) = mpsc::sync_channel(128);
+        let (sender, receiver) = mpsc::channel::<HandshakeMessage>();
+        let state_handle = Arc::clone(&self.state);
+        let allowed_hosts = self.allowed_hosts.clone();
         thread::spawn(move || {
+            let mut handshake_sender = Some(sender);
             for line in BufReader::new(reader).lines().map_while(Result::ok) {
-                let _ = sender.try_send(line);
+                if let Some(tx) = handshake_sender.as_ref() {
+                    if let Some(endpoint) = endpoint_from_line(&line) {
+                        let _ = tx.send(HandshakeMessage::Endpoint(endpoint));
+                        handshake_sender = None;
+                    } else {
+                        let _ = tx.send(HandshakeMessage::Line(line));
+                    }
+                } else if let Some(next_endpoint) = endpoint_from_line(&line) {
+                    apply_rotated_endpoint(
+                        &state_handle,
+                        &allowed_hosts,
+                        generation,
+                        next_endpoint,
+                    );
+                }
             }
         });
 
@@ -288,10 +322,10 @@ impl TunnelManager {
         let endpoint = loop {
             let remaining = Duration::from_secs(30).saturating_sub(started.elapsed());
             match receiver.recv_timeout(remaining) {
-                Ok(line) => {
-                    if let Some(endpoint) = endpoint_from_line(&line) {
-                        break self.verify_endpoint(endpoint);
-                    }
+                Ok(HandshakeMessage::Endpoint(endpoint)) => {
+                    break self.verify_endpoint(endpoint);
+                }
+                Ok(HandshakeMessage::Line(line)) => {
                     if !line.starts_with("debug") && !line.trim().is_empty() {
                         last_error = Some(line);
                     }
@@ -367,6 +401,33 @@ impl TunnelManager {
         }
         Err("SSH 已连接，但 HTTPS 地址尚未转发到本机 MCP。请检查网络或服务器的域名、证书和 Caddy 配置。".into())
     }
+}
+
+enum HandshakeMessage {
+    Endpoint(String),
+    Line(String),
+}
+
+fn apply_rotated_endpoint(
+    state: &Mutex<TunnelState>,
+    allowed_hosts: &RemoteHostAllowlist,
+    generation: u64,
+    next_endpoint: String,
+) -> bool {
+    let Some(host) = url_host(&next_endpoint) else {
+        return false;
+    };
+    let mut guard = state.lock().unwrap();
+    if guard.generation != generation || guard.child.is_none() {
+        return false;
+    }
+    if guard.endpoint.as_deref() == Some(next_endpoint.as_str()) {
+        return false;
+    }
+    allowed_hosts.allow(host);
+    guard.endpoint = Some(next_endpoint);
+    guard.error = None;
+    true
 }
 
 fn hosted_endpoint(line: &str) -> Option<String> {
@@ -487,5 +548,52 @@ mod tests {
         manager.save_self_hosted_config(&config).unwrap();
         assert_eq!(manager.self_hosted_config().unwrap(), config);
         std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn hosted_tunnel_domain_rotation_updates_endpoint_and_host_allowlist() {
+        use std::{
+            process::{Command, Stdio},
+            sync::Mutex,
+        };
+
+        let allowed_hosts = crate::mcp::RemoteHostAllowlist::default();
+        allowed_hosts.allow("first.app.lhr.life".into());
+        let child = Command::new("/bin/sleep")
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let state = Mutex::new(super::TunnelState {
+            generation: 1,
+            child: Some(child),
+            provider: Some("localhost.run".into()),
+            endpoint: Some("https://first.app.lhr.life/mcp".into()),
+            error: None,
+        });
+
+        assert!(super::apply_rotated_endpoint(
+            &state,
+            &allowed_hosts,
+            1,
+            "https://rotated.app.lhr.life/mcp".into(),
+        ));
+        assert!(!allowed_hosts.contains("first.app.lhr.life"));
+        assert!(allowed_hosts.contains("rotated.app.lhr.life"));
+        assert_eq!(
+            state.lock().unwrap().endpoint.as_deref(),
+            Some("https://rotated.app.lhr.life/mcp")
+        );
+
+        // Stale generation from a previous tunnel session must be ignored.
+        assert!(!super::apply_rotated_endpoint(
+            &state,
+            &allowed_hosts,
+            0,
+            "https://stale.app.lhr.life/mcp".into(),
+        ));
+        assert!(allowed_hosts.contains("rotated.app.lhr.life"));
     }
 }

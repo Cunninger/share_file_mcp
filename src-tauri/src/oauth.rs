@@ -13,7 +13,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD},
+};
 use rand::random;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -95,8 +98,10 @@ pub struct RegistrationRequest {
 struct RegistrationResponse {
     client_id: String,
     client_id_issued_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     client_secret: Option<String>,
-    client_secret_expires_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret_expires_at: Option<u64>,
     redirect_uris: Vec<String>,
     grant_types: Vec<String>,
     response_types: Vec<String>,
@@ -131,7 +136,7 @@ pub struct ConsentForm {
 #[derive(Deserialize)]
 pub struct TokenForm {
     grant_type: String,
-    client_id: String,
+    client_id: Option<String>,
     client_secret: Option<String>,
     code: Option<String>,
     redirect_uri: Option<String>,
@@ -141,9 +146,15 @@ pub struct TokenForm {
 
 #[derive(Deserialize)]
 pub struct RevokeForm {
-    client_id: String,
+    client_id: Option<String>,
     client_secret: Option<String>,
     token: String,
+}
+
+enum ClientCredentials {
+    None,
+    Basic(String),
+    Post(String),
 }
 
 impl OAuthManager {
@@ -193,6 +204,10 @@ impl OAuthManager {
             .map_err(|_| oauth_error("server_error", "Could not save OAuth data"))
     }
 
+    pub(crate) fn data_dir(&self) -> Option<&Path> {
+        self.path.as_deref().and_then(Path::parent)
+    }
+
     pub fn validate_access_token(&self, token: &str) -> bool {
         let mut data = self.data.lock().unwrap();
         let current_time = now();
@@ -220,8 +235,8 @@ pub async fn metadata(headers: HeaderMap) -> Response {
         "revocation_endpoint": format!("{issuer}/oauth/revoke"),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
-        "token_endpoint_auth_methods_supported": ["client_secret_post", "none"],
-        "revocation_endpoint_auth_methods_supported": ["client_secret_post", "none"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+        "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": ["mcp"]
     }))
@@ -271,8 +286,11 @@ pub async fn register(
     }
     let auth_method = request
         .token_endpoint_auth_method
-        .unwrap_or_else(|| "client_secret_post".into());
-    if !matches!(auth_method.as_str(), "client_secret_post" | "none") {
+        .unwrap_or_else(|| "client_secret_basic".into());
+    if !matches!(
+        auth_method.as_str(),
+        "client_secret_basic" | "client_secret_post" | "none"
+    ) {
         return oauth_error_response(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
@@ -280,7 +298,12 @@ pub async fn register(
         );
     }
     let client_id = random_token();
-    let client_secret = (auth_method == "client_secret_post").then(random_token);
+    let client_secret = matches!(
+        auth_method.as_str(),
+        "client_secret_basic" | "client_secret_post"
+    )
+    .then(random_token);
+    let client_secret_expires_at = client_secret.as_ref().map(|_| 0);
     let client_name = request
         .client_name
         .filter(|name| !name.trim().is_empty())
@@ -308,7 +331,7 @@ pub async fn register(
             client_id,
             client_id_issued_at: now(),
             client_secret,
-            client_secret_expires_at: 0,
+            client_secret_expires_at,
             redirect_uris: request.redirect_uris,
             grant_types: vec!["authorization_code".into(), "refresh_token".into()],
             response_types: vec!["code".into()],
@@ -441,17 +464,34 @@ pub async fn authorize_post(
     Redirect::to(callback.as_str()).into_response()
 }
 
-pub async fn token(State(manager): State<OAuthManager>, Form(form): Form<TokenForm>) -> Response {
-    let mut data = manager.data.lock().unwrap();
-    let Some(client) = data.clients.get(&form.client_id) else {
-        return token_error("invalid_client", "OAuth client is not registered");
+pub async fn token(
+    State(manager): State<OAuthManager>,
+    headers: HeaderMap,
+    Form(form): Form<TokenForm>,
+) -> Response {
+    let (client_id, credentials, used_basic) = match extract_client_credentials(
+        &headers,
+        form.client_id.as_deref(),
+        form.client_secret.as_deref(),
+    ) {
+        Ok((client_id, credentials)) => {
+            let is_basic = matches!(credentials, ClientCredentials::Basic(_));
+            (client_id, credentials, is_basic)
+        }
+        Err(used_basic) => {
+            return invalid_client_response(used_basic, "OAuth client authentication is invalid");
+        }
     };
-    if !client_authenticated(client, form.client_secret.as_deref()) {
-        return token_error("invalid_client", "OAuth client authentication failed");
+    let mut data = manager.data.lock().unwrap();
+    let Some(client) = data.clients.get(&client_id) else {
+        return invalid_client_response(used_basic, "OAuth client is not registered");
+    };
+    if !client_authenticated(client, &credentials) {
+        return invalid_client_response(used_basic, "OAuth client authentication failed");
     }
     let result = match form.grant_type.as_str() {
-        "authorization_code" => exchange_code(&mut data, &form),
-        "refresh_token" => refresh_tokens(&mut data, &form),
+        "authorization_code" => exchange_code(&mut data, &client_id, &form),
+        "refresh_token" => refresh_tokens(&mut data, &client_id, &form),
         _ => Err(oauth_error(
             "unsupported_grant_type",
             "Grant type is not supported",
@@ -470,19 +510,30 @@ pub async fn token(State(manager): State<OAuthManager>, Form(form): Form<TokenFo
     }
 }
 
-pub async fn revoke(State(manager): State<OAuthManager>, Form(form): Form<RevokeForm>) -> Response {
-    let mut data = manager.data.lock().unwrap();
-    let Some(client) = data.clients.get(&form.client_id) else {
+pub async fn revoke(
+    State(manager): State<OAuthManager>,
+    headers: HeaderMap,
+    Form(form): Form<RevokeForm>,
+) -> Response {
+    let Ok((client_id, credentials)) = extract_client_credentials(
+        &headers,
+        form.client_id.as_deref(),
+        form.client_secret.as_deref(),
+    ) else {
         return StatusCode::OK.into_response();
     };
-    if !client_authenticated(client, form.client_secret.as_deref()) {
+    let mut data = manager.data.lock().unwrap();
+    let Some(client) = data.clients.get(&client_id) else {
+        return StatusCode::OK.into_response();
+    };
+    if !client_authenticated(client, &credentials) {
         return StatusCode::OK.into_response();
     }
     let hash = token_hash(&form.token);
     if data
         .refresh_tokens
         .get(&hash)
-        .is_some_and(|grant| grant.client_id == form.client_id)
+        .is_some_and(|grant| grant.client_id == client_id)
     {
         data.refresh_tokens.remove(&hash);
         data.access_tokens
@@ -491,7 +542,7 @@ pub async fn revoke(State(manager): State<OAuthManager>, Form(form): Form<Revoke
     if data
         .access_tokens
         .get(&form.token)
-        .is_some_and(|grant| grant.client_id == form.client_id)
+        .is_some_and(|grant| grant.client_id == client_id)
     {
         data.access_tokens.remove(&form.token);
     }
@@ -505,7 +556,11 @@ pub async fn revoke(State(manager): State<OAuthManager>, Form(form): Form<Revoke
     StatusCode::OK.into_response()
 }
 
-fn exchange_code(data: &mut OAuthData, form: &TokenForm) -> Result<Value, OAuthError> {
+fn exchange_code(
+    data: &mut OAuthData,
+    client_id: &str,
+    form: &TokenForm,
+) -> Result<Value, OAuthError> {
     let code = form.code.as_ref().ok_or(oauth_error(
         "invalid_grant",
         "Authorization code is required",
@@ -521,7 +576,7 @@ fn exchange_code(data: &mut OAuthData, form: &TokenForm) -> Result<Value, OAuthE
         "PKCE code_verifier is required",
     ))?;
     if code_expires_at <= now()
-        || authorization_request.client_id != form.client_id
+        || authorization_request.client_id != client_id
         || authorization_request.redirect_uri != form.redirect_uri.as_deref().unwrap_or_default()
         || !valid_pkce_verifier(code_verifier)
         || !bool::from(
@@ -543,7 +598,7 @@ fn exchange_code(data: &mut OAuthData, form: &TokenForm) -> Result<Value, OAuthE
     data.refresh_tokens.insert(
         refresh_hash.clone(),
         RefreshGrant {
-            client_id: form.client_id.clone(),
+            client_id: client_id.to_owned(),
             scope: authorization_request.scope.clone(),
             expires_at: now() + REFRESH_TOKEN_LIFETIME,
         },
@@ -551,7 +606,7 @@ fn exchange_code(data: &mut OAuthData, form: &TokenForm) -> Result<Value, OAuthE
     data.access_tokens.insert(
         access.clone(),
         AccessGrant {
-            client_id: form.client_id.clone(),
+            client_id: client_id.to_owned(),
             refresh_hash,
             expires_at,
         },
@@ -564,7 +619,11 @@ fn exchange_code(data: &mut OAuthData, form: &TokenForm) -> Result<Value, OAuthE
     ))
 }
 
-fn refresh_tokens(data: &mut OAuthData, form: &TokenForm) -> Result<Value, OAuthError> {
+fn refresh_tokens(
+    data: &mut OAuthData,
+    client_id: &str,
+    form: &TokenForm,
+) -> Result<Value, OAuthError> {
     let refresh = form
         .refresh_token
         .as_ref()
@@ -574,7 +633,7 @@ fn refresh_tokens(data: &mut OAuthData, form: &TokenForm) -> Result<Value, OAuth
         .refresh_tokens
         .get_mut(&hash)
         .ok_or(oauth_error("invalid_grant", "Refresh token is invalid"))?;
-    if grant.client_id != form.client_id || grant.expires_at <= now() {
+    if grant.client_id != client_id || grant.expires_at <= now() {
         return Err(oauth_error(
             "invalid_grant",
             "Refresh token is invalid or expired",
@@ -587,7 +646,7 @@ fn refresh_tokens(data: &mut OAuthData, form: &TokenForm) -> Result<Value, OAuth
     data.access_tokens.insert(
         access.clone(),
         AccessGrant {
-            client_id: form.client_id.clone(),
+            client_id: client_id.to_owned(),
             refresh_hash: hash,
             expires_at,
         },
@@ -605,12 +664,81 @@ fn token_response(access: String, refresh: String, expires_at: u64, scope: &str)
     })
 }
 
-fn client_authenticated(client: &RegisteredClient, supplied_secret: Option<&str>) -> bool {
-    match (&client.secret_hash, supplied_secret) {
-        (None, None) if client.token_endpoint_auth_method == "none" => true,
-        (Some(expected), Some(supplied)) => {
-            bool::from(expected.as_bytes().ct_eq(token_hash(supplied).as_bytes()))
+fn extract_client_credentials(
+    headers: &HeaderMap,
+    form_client_id: Option<&str>,
+    form_client_secret: Option<&str>,
+) -> Result<(String, ClientCredentials), bool> {
+    if let Some(raw_header) = headers.get(axum::http::header::AUTHORIZATION) {
+        let header = raw_header.to_str().map_err(|_| true)?.trim();
+        let encoded = header
+            .get(..6)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("basic "))
+            .and_then(|_| header.get(6..))
+            .ok_or(true)?;
+        let decoded = BASE64_STANDARD.decode(encoded.trim()).map_err(|_| true)?;
+        let credentials = String::from_utf8(decoded).map_err(|_| true)?;
+        let (raw_id, raw_secret) = credentials.split_once(':').ok_or(true)?;
+        let client_id = form_url_decode(raw_id).map_err(|_| true)?;
+        let client_secret = form_url_decode(raw_secret).map_err(|_| true)?;
+        if client_id.is_empty()
+            || form_client_secret.is_some()
+            || form_client_id.is_some_and(|supplied| !supplied.is_empty() && supplied != client_id)
+        {
+            return Err(true);
         }
+        return Ok((client_id, ClientCredentials::Basic(client_secret)));
+    }
+    let Some(client_id) = form_client_id.filter(|id| !id.is_empty()) else {
+        return Err(false);
+    };
+    match form_client_secret {
+        Some(secret) => Ok((
+            client_id.to_owned(),
+            ClientCredentials::Post(secret.to_owned()),
+        )),
+        None => Ok((client_id.to_owned(), ClientCredentials::None)),
+    }
+}
+
+fn form_url_decode(input: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut index = 0;
+    let mut raw_bytes = Vec::with_capacity(bytes.len());
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                raw_bytes.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).map_err(|_| ())?;
+                let value = u8::from_str_radix(hex, 16).map_err(|_| ())?;
+                raw_bytes.push(value);
+                index += 3;
+            }
+            b'%' => return Err(()),
+            byte => {
+                raw_bytes.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(raw_bytes).map_err(|_| ())
+}
+
+fn client_authenticated(client: &RegisteredClient, credentials: &ClientCredentials) -> bool {
+    match (
+        client.token_endpoint_auth_method.as_str(),
+        &client.secret_hash,
+        credentials,
+    ) {
+        ("none", None, ClientCredentials::None) => true,
+        (
+            "client_secret_basic" | "client_secret_post",
+            Some(expected),
+            ClientCredentials::Basic(supplied) | ClientCredentials::Post(supplied),
+        ) => bool::from(expected.as_bytes().ct_eq(token_hash(supplied).as_bytes())),
         _ => false,
     }
 }
@@ -653,7 +781,7 @@ fn code_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-fn issuer(headers: &HeaderMap) -> Result<String, ()> {
+pub(crate) fn issuer(headers: &HeaderMap) -> Result<String, ()> {
     let host = headers
         .get(axum::http::header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -713,6 +841,18 @@ fn oauth_error_response(
     description: &'static str,
 ) -> Response {
     (status, Json(oauth_error(error, description))).into_response()
+}
+
+fn invalid_client_response(used_basic: bool, description: &'static str) -> Response {
+    if used_basic {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(axum::http::header::WWW_AUTHENTICATE, "Basic")],
+            Json(oauth_error("invalid_client", description)),
+        )
+            .into_response();
+    }
+    token_error("invalid_client", description)
 }
 
 fn token_error(error: &'static str, description: &'static str) -> Response {
@@ -783,7 +923,7 @@ mod tests {
         };
         let exchange_form = TokenForm {
             grant_type: "authorization_code".into(),
-            client_id: client_id.into(),
+            client_id: Some(client_id.into()),
             client_secret: None,
             code: Some(code.into()),
             redirect_uri: Some("https://oauth-redirect.googleusercontent.com/r/gemini".into()),
@@ -791,13 +931,13 @@ mod tests {
             refresh_token: None,
         };
 
-        let first_response = exchange_code(&mut data, &exchange_form).unwrap();
+        let first_response = exchange_code(&mut data, client_id, &exchange_form).unwrap();
         let returned_refresh_token = first_response["refresh_token"].as_str().unwrap();
         assert!(data.authorization_codes.is_empty());
         let issued_refresh_token = returned_refresh_token.to_owned();
         let refresh_form = TokenForm {
             grant_type: "refresh_token".into(),
-            client_id: client_id.into(),
+            client_id: Some(client_id.into()),
             client_secret: None,
             code: None,
             redirect_uri: None,
@@ -805,11 +945,94 @@ mod tests {
             refresh_token: Some(issued_refresh_token.clone()),
         };
 
-        let refreshed = refresh_tokens(&mut data, &refresh_form).unwrap();
+        let refreshed = refresh_tokens(&mut data, client_id, &refresh_form).unwrap();
         assert_eq!(refreshed["refresh_token"], issued_refresh_token);
         assert!(
             data.refresh_tokens
                 .contains_key(&token_hash(&issued_refresh_token))
+        );
+    }
+
+    #[tokio::test]
+    async fn public_client_registration_omits_secret_fields_and_default_uses_basic() {
+        use axum::{Json, body::to_bytes, extract::State};
+
+        let manager = super::OAuthManager::in_memory();
+        let public_response = super::register(
+            State(manager.clone()),
+            Json(super::RegistrationRequest {
+                redirect_uris: vec![
+                    "https://oauth-redirect.googleusercontent.com/r/gemini".into(),
+                ],
+                client_name: Some("Public Gemini".into()),
+                grant_types: None,
+                response_types: None,
+                token_endpoint_auth_method: Some("none".into()),
+            }),
+        )
+        .await;
+        assert_eq!(public_response.status(), axum::http::StatusCode::CREATED);
+        let public_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(public_response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(public_json["token_endpoint_auth_method"], "none");
+        assert!(public_json.get("client_secret").is_none());
+        assert!(public_json.get("client_secret_expires_at").is_none());
+
+        let default_response = super::register(
+            State(manager),
+            Json(super::RegistrationRequest {
+                redirect_uris: vec![
+                    "https://oauth-redirect.googleusercontent.com/r/gemini".into(),
+                ],
+                client_name: None,
+                grant_types: None,
+                response_types: None,
+                token_endpoint_auth_method: None,
+            }),
+        )
+        .await;
+        assert_eq!(default_response.status(), axum::http::StatusCode::CREATED);
+        let default_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(default_response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            default_json["token_endpoint_auth_method"],
+            "client_secret_basic"
+        );
+        assert!(default_json["client_secret"].as_str().is_some());
+        assert_eq!(default_json["client_secret_expires_at"], 0);
+    }
+
+    #[test]
+    fn extracts_rfc6749_basic_credentials_and_rejects_dual_auth() {
+        use axum::http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let mut headers = HeaderMap::new();
+        let encoded = STANDARD.encode("client%3Aid:secret%2Bvalue");
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {encoded}")).unwrap(),
+        );
+        let (client_id, credentials) =
+            super::extract_client_credentials(&headers, None, None).unwrap();
+        assert_eq!(client_id, "client:id");
+        assert!(matches!(
+            credentials,
+            super::ClientCredentials::Basic(secret) if secret == "secret+value"
+        ));
+        assert!(
+            super::extract_client_credentials(&headers, Some("client:id"), Some("dup")).is_err()
+        );
+        assert!(
+            super::extract_client_credentials(&headers, Some("other"), None).is_err()
         );
     }
 }

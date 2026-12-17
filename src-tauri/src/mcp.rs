@@ -1,8 +1,10 @@
 use std::{
-    io::{self, Read},
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::{access_key::AccessKeyState, folders::AuthorizedDirectories, oauth::OAuthManager};
@@ -269,7 +271,7 @@ impl RemoteHostAllowlist {
         *self.host.write().unwrap() = None;
     }
 
-    fn contains(&self, host: &str) -> bool {
+    pub(crate) fn contains(&self, host: &str) -> bool {
         self.host.read().unwrap().as_deref() == Some(host)
     }
 
@@ -331,7 +333,10 @@ pub fn start_with_oauth(
         move || Ok(McpServer::new(authorized_directories.clone())),
         Default::default(),
         StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
             .with_sse_keep_alive(None)
+            .with_sse_retry(None)
             .disable_allowed_hosts()
             .with_cancellation_token(server_shutdown.child_token()),
     );
@@ -341,6 +346,11 @@ pub fn start_with_oauth(
             (access_key, oauth.clone(), allowed_hosts.clone()),
             authenticate,
         ));
+    let request_logger = RequestLogger::new(
+        oauth
+            .data_dir()
+            .map(|dir| dir.join(REQUEST_LOG_FILE)),
+    );
     let oauth_router = axum::Router::new()
         .route(
             "/.well-known/oauth-authorization-server",
@@ -348,6 +358,10 @@ pub fn start_with_oauth(
         )
         .route(
             "/.well-known/oauth-protected-resource",
+            get(crate::oauth::protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
             get(crate::oauth::protected_resource_metadata),
         )
         .route("/oauth/register", post(crate::oauth::register))
@@ -361,7 +375,8 @@ pub fn start_with_oauth(
     let router = axum::Router::new()
         .merge(mcp_router)
         .merge(oauth_router)
-        .layer(from_fn_with_state(allowed_hosts, validate_host));
+        .layer(from_fn_with_state(allowed_hosts, validate_host))
+        .layer(from_fn_with_state(request_logger, log_request));
 
     tauri::async_runtime::spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener)
@@ -426,12 +441,9 @@ async fn authenticate(
         return next.run(request).await;
     }
 
-    let host = request
-        .headers()
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("localhost");
-    let resource_metadata = format!("https://{host}/.well-known/oauth-protected-resource");
+    let issuer =
+        crate::oauth::issuer(request.headers()).unwrap_or_else(|_| "http://localhost".into());
+    let resource_metadata = format!("{issuer}/.well-known/oauth-protected-resource/mcp");
     let challenge = format!("Bearer resource_metadata=\"{resource_metadata}\", scope=\"mcp\"");
     (
         StatusCode::UNAUTHORIZED,
@@ -445,4 +457,67 @@ async fn authenticate(
         "OAuth authorization required",
     )
         .into_response()
+}
+
+const REQUEST_LOG_FILE: &str = "requests.log";
+const MAX_REQUEST_LOG_BYTES: u64 = 256 * 1024;
+
+#[derive(Clone)]
+struct RequestLogger {
+    path: Option<PathBuf>,
+    lock: Arc<Mutex<()>>,
+}
+
+impl RequestLogger {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    fn record(&self, method: &str, path: &str, status: u16) {
+        let Some(log_path) = self.path.as_ref() else {
+            return;
+        };
+        let _guard = self.lock.lock().unwrap();
+        if fs::metadata(log_path)
+            .map(|metadata| metadata.len() >= MAX_REQUEST_LOG_BYTES)
+            .unwrap_or(false)
+        {
+            let _ = fs::rename(log_path, log_path.with_extension("log.1"));
+        }
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let sanitized_path: String = path
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect();
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
+            let _ = writeln!(file, "{timestamp} {method} {sanitized_path} {status}");
+        }
+    }
+}
+
+async fn log_request(
+    State(logger): State<RequestLogger>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let response = next.run(request).await;
+    logger.record(&method, &path, response.status().as_u16());
+    response
 }

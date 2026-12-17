@@ -51,9 +51,7 @@
 - **THEN** 系统将文件移入 macOS 废纸篓并报告操作结果
 
 ### Requirement: 使用可轮换密钥鉴权远程访问
-系统 MUST 要求远程 MCP 请求提供当前有效的访问密钥。轮换密钥后，旧密钥 MUST 立即失效。
-
-系统 MUST 支持 OAuth 2.1 授权码流程与 PKCE，以兼容要求 OAuth 的 MCP 客户端。系统 MUST 提供 OAuth 授权服务器发现元数据和动态客户端注册。用户批准 OAuth 授权之前，系统 MUST 拒绝对 MCP 工具的访问。系统 MUST 支持刷新令牌，使客户端可持续连接。
+系统 MUST 要求远程 MCP 请求提供当前有效的访问密钥或已授权的 OAuth 访问令牌。轮换访问密钥后，旧密钥 MUST 立即失效。
 
 #### Scenario: 使用有效密钥访问
 - **WHEN** 远程 MCP 客户端提交当前有效的访问密钥
@@ -67,9 +65,12 @@
 - **WHEN** 用户轮换密钥后，客户端继续提交旧密钥
 - **THEN** 系统拒绝请求
 
+### Requirement: 支持云端客户端 OAuth 2.1 授权与发现
+系统 MUST 支持 OAuth 2.1 授权码流程、PKCE 与刷新令牌，提供授权服务器元数据、路径级受保护资源元数据（`/.well-known/oauth-protected-resource/mcp` 及兼容根路径）和动态客户端注册。未鉴权 `/mcp` 的 `401` `WWW-Authenticate` 头 MUST 指向路径级受保护资源元数据。动态注册省略认证方式时 MUST 默认使用 `client_secret_basic`；令牌与撤销接口 MUST 支持 `client_secret_basic`、`client_secret_post` 和 `none`；`none` 注册响应 MUST 省略密钥相关字段。用户批准前 MUST 拒绝 MCP 工具访问。
+
 #### Scenario: Gemini 动态注册 OAuth 客户端
-- **WHEN** Gemini 请求 OAuth 授权服务器元数据并注册客户端
-- **THEN** 系统返回可用的授权端点、令牌端点、PKCE S256 能力及已注册的客户端标识
+- **WHEN** Gemini 请求受保护资源元数据或 OAuth 授权服务器元数据并注册客户端（含使用默认 `client_secret_basic`、`client_secret_post` 或 `none` 认证方式）
+- **THEN** 系统返回可用的授权端点、令牌端点、PKCE S256 能力及已注册的客户端标识，且公共客户端（`none`）注册响应不包含空密钥字段
 
 #### Scenario: 用户批准 OAuth 授权
 - **WHEN** 用户在授权页确认 Gemini 请求访问文件服务
@@ -80,11 +81,15 @@
 - **THEN** 系统拒绝其 MCP 工具请求
 
 ### Requirement: 支持两种远程连接来源
-系统 MUST 支持通过第三方托管隧道和用户自备的公网服务器与域名，将本机 MCP 服务提供给云端 AI。
+系统 MUST 支持通过第三方托管隧道和用户自备的公网服务器与域名，将本机 MCP 服务提供给云端 AI。当第三方托管隧道在连接存活期间轮换公网域名时，系统 MUST 同步更新当前远程端点状态与允许访问的 `Host` 白名单。
 
 #### Scenario: 使用第三方托管隧道连接
 - **WHEN** 用户选择第三方托管隧道并建立连接
 - **THEN** 云端 MCP 客户端可通过该隧道访问本机服务
+
+#### Scenario: 托管隧道在线轮换临时域名
+- **WHEN** 第三方托管隧道在现有 SSH 连接上输出新的公网 HTTPS 域名
+- **THEN** 系统同步更新允许访问的远程主机白名单与当前显示的远程 MCP 地址
 
 #### Scenario: 使用用户自备服务器连接
 - **WHEN** 用户配置自己的公网服务器与域名并建立连接
