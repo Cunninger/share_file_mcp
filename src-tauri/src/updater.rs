@@ -374,6 +374,37 @@ const PROXY_ENV_KEYS: &[&str] = &[
     "http_proxy",
 ];
 
+const OUTBOUND_PROXY_ENV_PRIORITY: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+pub(crate) fn sanitize_explicit_proxy_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub(crate) fn effective_outbound_proxy() -> Option<String> {
+    for key in OUTBOUND_PROXY_ENV_PRIORITY {
+        if let Ok(raw) = env::var(key)
+            && let Some(proxy) = sanitize_explicit_proxy_value(&raw)
+        {
+            return Some(proxy);
+        }
+    }
+    detect_macos_system_proxy()
+}
+
 pub(crate) fn has_explicit_proxy_env() -> bool {
     PROXY_ENV_KEYS.iter().any(|key| {
         env::var(key)

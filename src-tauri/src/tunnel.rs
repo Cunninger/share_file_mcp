@@ -1,12 +1,12 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, pipe},
-    net::IpAddr,
+    io::{BufRead, BufReader, Read, Write, pipe},
+    net::{IpAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -25,6 +25,8 @@ const CLOUDFLARE_MISSING_BIN_ERROR: &str =
 const SSH_VERIFY_ERROR: &str =
     "SSH 已连接，但 HTTPS 地址尚未转发到本机 MCP。请检查网络或服务器的域名、证书和 Caddy 配置。";
 const CLOUDFLARE_VERIFY_ERROR: &str = "Cloudflare 隧道已连接，但 HTTPS 地址尚未转发到本机 MCP。请检查网络或 Cloudflare Tunnel 域名转发配置。";
+const CLOUDFLARE_QUICK_RATE_LIMIT_ERROR: &str = "Cloudflare 临时隧道接口触发限流 (HTTP 429)：当前网络或代理节点请求较频繁，请稍后重试、切换代理节点，或直接使用下方 localhost.run / Cloudflare 固定域名";
+const QUICK_TUNNEL_UPSTREAM_URL: &str = "https://api.trycloudflare.com/tunnel";
 const RECONNECTING_ERROR_MESSAGE: &str = "隧道连接中断，正在自动重连…";
 const DEFAULT_RECONNECT_BACKOFF_SECS: [u64; 5] = [2, 5, 10, 20, 30];
 const HOMEBREW_BOTTLE_MIRRORS: &[(&str, &str)] = &[
@@ -67,6 +69,10 @@ pub struct TunnelManager {
     reconnect_backoff: Arc<Mutex<Vec<Duration>>>,
     #[cfg(test)]
     test_verifier: Arc<RwLock<Option<TestEndpointVerifier>>>,
+    #[cfg(test)]
+    test_quick_proxy: Arc<RwLock<Option<String>>>,
+    #[cfg(test)]
+    test_quick_upstream: Arc<RwLock<Option<String>>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -208,6 +214,10 @@ impl TunnelManager {
             )),
             #[cfg(test)]
             test_verifier: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            test_quick_proxy: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            test_quick_upstream: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -904,21 +914,26 @@ impl TunnelManager {
                     Some(path) => path,
                     None => self.ensure_cloudflared_binary()?,
                 };
+                let quick_shim = self.quick_tunnel_outbound_proxy().and_then(|proxy| {
+                    QuickTunnelProvisionShim::start(proxy, self.quick_tunnel_upstream_url()).ok()
+                });
+                let local_url = format!("http://127.0.0.1:{}", self.local_port);
                 let mut command = Command::new(binary);
+                command.args(["tunnel", "--no-autoupdate"]);
+                if let Some(ref shim) = quick_shim {
+                    command.args(["--quick-service", shim.url()]);
+                }
                 command
-                    .args([
-                        "tunnel",
-                        "--no-autoupdate",
-                        "--url",
-                        &format!("http://127.0.0.1:{}", self.local_port),
-                    ])
+                    .args(["--url", &local_url])
                     .env_remove("TUNNEL_TOKEN");
-                self.start_cloudflare_attempt(
+                let result = self.start_cloudflare_attempt(
                     session_id,
                     "Cloudflare 临时隧道",
                     command,
                     cloudflare_quick_endpoint,
-                )
+                );
+                drop(quick_shim);
+                result
             }
             DesiredTunnel::CloudflareNamed { domain, token } => {
                 let binary = match pre_resolved_cloudflared {
@@ -1006,6 +1021,7 @@ impl TunnelManager {
             CLOUDFLARE_VERIFY_ERROR,
             endpoint_from_line,
         )
+        .map_err(humanize_cloudflare_tunnel_error)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1273,6 +1289,7 @@ impl TunnelManager {
 
     fn verify_endpoint(&self, session_id: u64, endpoint: String) -> Result<String, String> {
         let host = url_host(&endpoint).ok_or("隧道返回了无效的地址")?;
+        let is_trycloudflare = host.ends_with(".trycloudflare.com");
         if !self.allow_host_for_session(session_id, host) {
             return Err("隧道连接已取消".into());
         }
@@ -1282,57 +1299,84 @@ impl TunnelManager {
             return verifier(&endpoint).map(|()| endpoint);
         }
 
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let verify_timeout = if is_trycloudflare {
+            Duration::from_secs(40)
+        } else {
+            Duration::from_secs(20)
+        };
+        let maybe_proxy = crate::updater::effective_outbound_proxy();
+        let expected_instance = self.allowed_hosts.instance().to_string();
+        let deadline = Instant::now() + verify_timeout;
         let mut attempt = 0u32;
         loop {
             if !self.is_session_active(session_id) {
                 return Err("隧道连接已取消".into());
             }
-            attempt += 1;
-            let probe = Command::new("/usr/bin/curl")
-                .args([
-                    "--disable",
-                    "--silent",
-                    "--head",
-                    "--connect-timeout",
-                    "4",
-                    "--max-time",
-                    "5",
-                    "--proto",
-                    "=https",
-                    "--output",
-                    "/dev/null",
-                    "--write-out",
-                    "%{http_code}",
-                    "--dump-header",
-                    "-",
-                    &endpoint,
-                ])
-                .output()
-                .map_err(|error| format!("无法检查远程地址：{error}"))?;
-            let headers = String::from_utf8_lossy(&probe.stdout);
-            if probe.status.success()
-                && headers.ends_with("401")
-                && headers.lines().any(|line| {
-                    line.split_once(':').is_some_and(|(header, value)| {
-                        header.eq_ignore_ascii_case(INSTANCE_HEADER)
-                            && value.trim() == self.allowed_hosts.instance()
-                    })
-                })
-            {
-                return Ok(endpoint);
-            }
-            if attempt >= 8 || Instant::now() >= deadline {
-                break;
-            }
-            for _ in 0..10 {
+            attempt = attempt.saturating_add(1);
+
+            if let Some(ref proxy) = maybe_proxy {
+                if probe_endpoint_once(&endpoint, &expected_instance, Some(proxy.as_str()))? {
+                    return Ok(endpoint);
+                }
                 if !self.is_session_active(session_id) {
                     return Err("隧道连接已取消".into());
                 }
-                thread::sleep(Duration::from_millis(100));
+                if Instant::now() < deadline
+                    && probe_endpoint_once(&endpoint, &expected_instance, None)?
+                {
+                    return Ok(endpoint);
+                }
+            } else if probe_endpoint_once(&endpoint, &expected_instance, None)? {
+                return Ok(endpoint);
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+
+            let sleep_ms = 250u64.saturating_mul(u64::from(attempt)).min(1000);
+            let target_sleep =
+                Duration::from_millis(sleep_ms).min(deadline.saturating_duration_since(now));
+            let sleep_started = Instant::now();
+            while sleep_started.elapsed() < target_sleep {
+                if !self.is_session_active(session_id) {
+                    return Err("隧道连接已取消".into());
+                }
+                let slice = target_sleep
+                    .saturating_sub(sleep_started.elapsed())
+                    .min(Duration::from_millis(50));
+                if slice.is_zero() {
+                    break;
+                }
+                thread::sleep(slice);
             }
         }
         Err(SSH_VERIFY_ERROR.into())
+    }
+
+    fn quick_tunnel_outbound_proxy(&self) -> Option<String> {
+        #[cfg(test)]
+        {
+            self.test_quick_proxy.read().ok().and_then(|guard| guard.clone())
+        }
+        #[cfg(not(test))]
+        {
+            crate::updater::effective_outbound_proxy()
+        }
+    }
+
+    fn quick_tunnel_upstream_url(&self) -> String {
+        #[cfg(test)]
+        if let Some(url) = self
+            .test_quick_upstream
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+        {
+            return url;
+        }
+        QUICK_TUNNEL_UPSTREAM_URL.to_string()
     }
 
     #[cfg(test)]
@@ -1347,6 +1391,429 @@ impl TunnelManager {
     ) {
         *self.test_verifier.write().unwrap() = Some(Arc::new(verifier));
     }
+
+    #[cfg(test)]
+    fn set_test_quick_proxy(&self, proxy: Option<String>, upstream: Option<String>) {
+        *self.test_quick_proxy.write().unwrap() = proxy;
+        *self.test_quick_upstream.write().unwrap() = upstream;
+    }
+}
+
+struct QuickTunnelProvisionShim {
+    url: String,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl QuickTunnelProvisionShim {
+    fn start(proxy: String, upstream_url: String) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|error| format!("无法启动本地临时隧道代理垫片：{error}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("无法配置本地临时隧道代理垫片：{error}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|error| format!("无法读取本地临时隧道代理垫片端口：{error}"))?;
+        let url = format!("http://127.0.0.1:{}", local_addr.port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+
+        let worker = thread::spawn(move || {
+            while !worker_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        handle_quick_tunnel_shim_client(&mut stream, &proxy, &upstream_url);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            url,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for QuickTunnelProvisionShim {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn find_header_terminator(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn shim_reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
+        _ => "OK",
+    }
+}
+
+fn write_shim_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let reason = shim_reason_phrase(status);
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn handle_quick_tunnel_shim_client(stream: &mut TcpStream, proxy: &str, upstream_url: &str) {
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    const MAX_BODY_BYTES: usize = 64 * 1024;
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = find_header_terminator(&buf) {
+            if pos > MAX_HEADER_BYTES {
+                let _ = write_shim_http_response(
+                    stream,
+                    431,
+                    br#"{"success":false,"error":"request headers too large"}"#,
+                );
+                return;
+            }
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            let _ = write_shim_http_response(
+                stream,
+                431,
+                br#"{"success":false,"error":"request headers too large"}"#,
+            );
+            return;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(read_len) => buf.extend_from_slice(&chunk[..read_len]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    };
+
+    let Ok(header_text) = std::str::from_utf8(&buf[..header_end]) else {
+        let _ = write_shim_http_response(
+            stream,
+            400,
+            br#"{"success":false,"error":"invalid utf-8 headers"}"#,
+        );
+        return;
+    };
+
+    let mut lines = header_text.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return;
+    };
+    let mut req_parts = request_line.split_whitespace();
+    let Some(_method) = req_parts.next() else {
+        let _ = write_shim_http_response(
+            stream,
+            400,
+            br#"{"success":false,"error":"malformed request line"}"#,
+        );
+        return;
+    };
+    let Some(raw_target) = req_parts.next() else {
+        let _ = write_shim_http_response(
+            stream,
+            400,
+            br#"{"success":false,"error":"malformed request target"}"#,
+        );
+        return;
+    };
+    if !raw_target.starts_with("/tunnel") {
+        let _ = write_shim_http_response(stream, 404, br#"{"success":false,"error":"not found"}"#);
+        return;
+    }
+
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            match val.trim().parse::<usize>() {
+                Ok(len) if len <= MAX_BODY_BYTES => content_length = len,
+                Ok(_) => {
+                    let _ = write_shim_http_response(
+                        stream,
+                        413,
+                        br#"{"success":false,"error":"payload too large"}"#,
+                    );
+                    return;
+                }
+                Err(_) => {
+                    let _ = write_shim_http_response(
+                        stream,
+                        400,
+                        br#"{"success":false,"error":"invalid content-length"}"#,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    let body_start = header_end + 4;
+    let already_buffered = &buf[body_start..];
+    let mut req_body = Vec::with_capacity(content_length);
+    let initial_take = already_buffered.len().min(content_length);
+    req_body.extend_from_slice(&already_buffered[..initial_take]);
+
+    while req_body.len() < content_length {
+        let remaining = content_length - req_body.len();
+        let max_read = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..max_read]) {
+            Ok(0) => {
+                let _ = write_shim_http_response(
+                    stream,
+                    400,
+                    br#"{"success":false,"error":"unexpected eof reading request body"}"#,
+                );
+                return;
+            }
+            Ok(read_len) => req_body.extend_from_slice(&chunk[..read_len]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+
+    let (status, resp_body) = provision_quick_tunnel_upstream(upstream_url, proxy, &req_body);
+    let _ = write_shim_http_response(stream, status, &resp_body);
+}
+
+struct UpstreamCurlOutcome {
+    http_code: Option<u16>,
+    body: Vec<u8>,
+    error_detail: String,
+}
+
+fn run_quick_tunnel_curl_attempt(
+    upstream_url: &str,
+    proxy: Option<&str>,
+    connect_timeout_secs: &str,
+    max_time_secs: &str,
+    req_body: &[u8],
+) -> UpstreamCurlOutcome {
+    #[cfg(test)]
+    let proto_rule = if upstream_url.starts_with("http://127.0.0.1:") {
+        "=http,https"
+    } else {
+        "=https"
+    };
+    #[cfg(not(test))]
+    let proto_rule = "=https";
+
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args(["--disable", "--silent", "--show-error"]);
+    if let Some(proxy_url) = proxy {
+        cmd.args(["--noproxy", "", "-x", proxy_url]);
+    } else {
+        cmd.args(["--noproxy", "*"]);
+    }
+    cmd.args([
+        "--connect-timeout",
+        connect_timeout_secs,
+        "--max-time",
+        max_time_secs,
+        "--proto",
+        proto_rule,
+        "-H",
+        "User-Agent: cloudflared/2026.12.1",
+        "-H",
+        "Content-Type: application/json",
+        "--write-out",
+        "\n%{http_code}",
+        "-X",
+        "POST",
+    ]);
+
+    let has_body = !req_body.is_empty();
+    if has_body {
+        cmd.args(["--data-binary", "@-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    } else {
+        cmd.args(["--data-binary", ""])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+    cmd.arg("--").arg(upstream_url);
+
+    let output = if has_body {
+        match cmd.spawn() {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(req_body);
+                }
+                child.wait_with_output()
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        cmd.output()
+    };
+
+    let Ok(out) = output else {
+        return UpstreamCurlOutcome {
+            http_code: None,
+            body: Vec::new(),
+            error_detail: "failed to spawn curl".into(),
+        };
+    };
+
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let (body_slice, status_slice) = match out.stdout.iter().rposition(|&b| b == b'\n') {
+        Some(idx) => (&out.stdout[..idx], &out.stdout[idx + 1..]),
+        None => (&out.stdout[..], &[][..]),
+    };
+    let parsed_code = std::str::from_utf8(status_slice)
+        .ok()
+        .and_then(|text| text.trim().parse::<u16>().ok())
+        .filter(|&code| code >= 100);
+
+    let http_code = if out.status.success() {
+        parsed_code
+    } else {
+        None
+    };
+
+    UpstreamCurlOutcome {
+        http_code,
+        body: body_slice.to_vec(),
+        error_detail: if stderr.is_empty() {
+            format!("curl exited with {:?}", out.status.code())
+        } else {
+            stderr
+        },
+    }
+}
+
+fn provision_quick_tunnel_upstream(
+    upstream_url: &str,
+    proxy: &str,
+    req_body: &[u8],
+) -> (u16, Vec<u8>) {
+    let first = run_quick_tunnel_curl_attempt(upstream_url, Some(proxy), "8", "12", req_body);
+    if let Some(code) = first.http_code {
+        if (200..=299).contains(&code) {
+            return (code, first.body);
+        }
+        if code != 429 && code < 500 {
+            return (code, first.body);
+        }
+    }
+
+    let second = run_quick_tunnel_curl_attempt(upstream_url, None, "6", "10", req_body);
+    if let Some(second_code) = second.http_code
+        && ((200..=299).contains(&second_code) || first.http_code.is_none())
+    {
+        return (second_code, second.body);
+    }
+
+    if let Some(first_code) = first.http_code {
+        return (first_code, first.body);
+    }
+
+    let detail = if !first.error_detail.is_empty() {
+        first.error_detail
+    } else {
+        second.error_detail
+    };
+    let fallback_json = serde_json::json!({
+        "success": false,
+        "error": format!("quick tunnel upstream unreachable: {detail}"),
+    })
+    .to_string()
+    .into_bytes();
+    (502, fallback_json)
+}
+
+fn probe_endpoint_once(
+    endpoint: &str,
+    expected_instance: &str,
+    proxy: Option<&str>,
+) -> Result<bool, String> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args(["--disable", "--silent", "--head"]);
+    if let Some(proxy_url) = proxy {
+        cmd.args(["--noproxy", "", "-x", proxy_url]);
+    } else {
+        cmd.args(["--noproxy", "*"]);
+    }
+    cmd.args([
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        "5",
+        "--proto",
+        "=https",
+        "--output",
+        "/dev/null",
+        "--write-out",
+        "%{http_code}",
+        "--dump-header",
+        "-",
+        "--",
+        endpoint,
+    ]);
+    let probe = cmd
+        .output()
+        .map_err(|error| format!("无法检查远程地址：{error}"))?;
+    let headers = String::from_utf8_lossy(&probe.stdout);
+    Ok(probe.status.success()
+        && headers.ends_with("401")
+        && headers.lines().any(|line| {
+            line.split_once(':').is_some_and(|(header, value)| {
+                header.eq_ignore_ascii_case(INSTANCE_HEADER) && value.trim() == expected_instance
+            })
+        }))
+}
+
+fn humanize_cloudflare_tunnel_error(raw: String) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("quick tunnel provisioning failed with status 429")
+        || (lower.contains("429") && lower.contains("quick tunnel"))
+    {
+        return CLOUDFLARE_QUICK_RATE_LIMIT_ERROR.to_string();
+    }
+    raw
 }
 
 enum HandshakeMessage {
@@ -3112,5 +3579,254 @@ mod tests {
         ));
         assert!(!should_use_system_proxy_for_url("https://localhost/mcp"));
         assert!(!should_use_system_proxy_for_url("https://[::1]:8443/mcp"));
+
+        assert_eq!(
+            crate::updater::sanitize_explicit_proxy_value("  http://127.0.0.1:7897 \n"),
+            Some("http://127.0.0.1:7897".into())
+        );
+        assert_eq!(crate::updater::sanitize_explicit_proxy_value("   "), None);
+        assert_eq!(
+            crate::updater::sanitize_explicit_proxy_value("-oEvil"),
+            None
+        );
+        assert_eq!(
+            crate::updater::sanitize_explicit_proxy_value("http://127.0.0.1:7897\r\nEvil: 1"),
+            None
+        );
+    }
+
+    #[test]
+    fn humanize_cloudflare_tunnel_error_translates_quick_tunnel_429_to_chinese() {
+        use super::{CLOUDFLARE_QUICK_RATE_LIMIT_ERROR, humanize_cloudflare_tunnel_error};
+
+        let exact_raw = "2026-12-17T15:00:00Z ERR failed to request quick Tunnel: quick tunnel provisioning failed with status 429".to_string();
+        assert_eq!(
+            humanize_cloudflare_tunnel_error(exact_raw),
+            CLOUDFLARE_QUICK_RATE_LIMIT_ERROR
+        );
+
+        let variant_raw = "ERR Quick Tunnel error: HTTP 429 Too Many Requests".to_string();
+        assert_eq!(
+            humanize_cloudflare_tunnel_error(variant_raw),
+            CLOUDFLARE_QUICK_RATE_LIMIT_ERROR
+        );
+
+        let other_raw = "ERR failed to connect to edge".to_string();
+        assert_eq!(
+            humanize_cloudflare_tunnel_error(other_raw.clone()),
+            other_raw
+        );
+    }
+
+    fn spawn_single_mock_http_server(
+        status_line: &'static str,
+        response_body: &'static str,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_sink = Arc::clone(&captured);
+
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = stream.read(&mut buf) {
+                    captured_sink
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), captured)
+    }
+
+    fn closed_loopback_http_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn curl_shim_request(method: &str, url: &str, body: Option<&str>) -> (u16, String) {
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.args([
+            "--disable",
+            "--noproxy",
+            "*",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "5",
+            "--write-out",
+            "\n%{http_code}",
+            "-X",
+            method,
+        ]);
+        if let Some(payload) = body {
+            cmd.args(["-H", "Content-Type: application/json", "--data-binary", payload]);
+        }
+        cmd.arg("--").arg(url);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "curl to shim failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let (resp_body, code_str) = stdout.rsplit_once('\n').unwrap();
+        (code_str.trim().parse::<u16>().unwrap(), resp_body.to_string())
+    }
+
+    #[test]
+    fn quick_tunnel_provision_shim_forwards_via_proxy_and_falls_back_on_429_or_proxy_failure() {
+        use super::QuickTunnelProvisionShim;
+
+        // 1. Primary proxy returns 200 JSON + non-/tunnel returns 404.
+        let (proxy_ok_url, proxy_captured) = spawn_single_mock_http_server(
+            "200 OK",
+            r#"{"success":true,"result":{"hostname":"via-proxy.trycloudflare.com"}}"#,
+        );
+        let unused_upstream = format!("{}/tunnel", closed_loopback_http_url());
+        let shim = QuickTunnelProvisionShim::start(proxy_ok_url, unused_upstream).unwrap();
+
+        let (not_found_code, _) = curl_shim_request("POST", &format!("{}/health", shim.url()), None);
+        assert_eq!(not_found_code, 404);
+
+        let (ok_code, ok_body) = curl_shim_request(
+            "POST",
+            &format!("{}/tunnel", shim.url()),
+            Some(r#"{"probe":1}"#),
+        );
+        assert_eq!(ok_code, 200);
+        assert!(ok_body.contains("via-proxy.trycloudflare.com"));
+        let recorded_reqs = proxy_captured.lock().unwrap();
+        assert_eq!(recorded_reqs.len(), 1);
+        assert!(recorded_reqs[0].contains("User-Agent: cloudflared/2026.12.1"));
+        assert!(recorded_reqs[0].contains(r#"{"probe":1}"#));
+        drop(recorded_reqs);
+
+        let drop_start = Instant::now();
+        drop(shim);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(250),
+            "QuickTunnelProvisionShim drop took too long"
+        );
+
+        // 2. Primary proxy returns 429 -> automatic direct fallback returns 200 JSON!
+        let (proxy_429_url, _) = spawn_single_mock_http_server(
+            "429 Too Many Requests",
+            r#"{"success":false,"error":"proxy rate limit"}"#,
+        );
+        let (direct_ok_base, _) = spawn_single_mock_http_server(
+            "200 OK",
+            r#"{"success":true,"result":{"hostname":"direct-fallback.trycloudflare.com"}}"#,
+        );
+        let shim_fallback =
+            QuickTunnelProvisionShim::start(proxy_429_url, format!("{direct_ok_base}/tunnel"))
+                .unwrap();
+        let (fb_code, fb_body) =
+            curl_shim_request("POST", &format!("{}/tunnel", shim_fallback.url()), None);
+        assert_eq!(fb_code, 200);
+        assert!(fb_body.contains("direct-fallback.trycloudflare.com"));
+        drop(shim_fallback);
+
+        // 3. Primary proxy unreachable -> automatic direct fallback returns 200 JSON!
+        let dead_proxy = closed_loopback_http_url();
+        let (direct_ok_base2, _) = spawn_single_mock_http_server(
+            "200 OK",
+            r#"{"success":true,"result":{"hostname":"after-dead-proxy.trycloudflare.com"}}"#,
+        );
+        let shim_dead_proxy =
+            QuickTunnelProvisionShim::start(dead_proxy, format!("{direct_ok_base2}/tunnel"))
+                .unwrap();
+        let (dp_code, dp_body) =
+            curl_shim_request("POST", &format!("{}/tunnel", shim_dead_proxy.url()), None);
+        assert_eq!(dp_code, 200);
+        assert!(dp_body.contains("after-dead-proxy.trycloudflare.com"));
+        drop(shim_dead_proxy);
+
+        // 4. Primary proxy returns 429 AND direct fallback fails -> returns primary's exact 429 status & body!
+        let (proxy_429_only, _) = spawn_single_mock_http_server(
+            "429 Too Many Requests",
+            r#"{"success":false,"error":"both rate limited"}"#,
+        );
+        let dead_upstream = format!("{}/tunnel", closed_loopback_http_url());
+        let shim_both_fail = QuickTunnelProvisionShim::start(proxy_429_only, dead_upstream).unwrap();
+        let (fail_code, fail_body) =
+            curl_shim_request("POST", &format!("{}/tunnel", shim_both_fail.url()), None);
+        assert_eq!(fail_code, 429);
+        assert!(fail_body.contains("both rate limited"));
+        drop(shim_both_fail);
+    }
+
+    #[test]
+    fn cloudflare_quick_wires_quick_service_shim_and_translates_429_error() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::CLOUDFLARE_QUICK_RATE_LIMIT_ERROR;
+
+        let data_dir = unique_temp_dir("share-file-mcp-cf-quick-shim-e2e");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let (mock_proxy_url, _) = spawn_single_mock_http_server(
+            "200 OK",
+            "https://shim-wired-ok.trycloudflare.com",
+        );
+        let dead_upstream = format!("{}/tunnel", closed_loopback_http_url());
+
+        let mock_script = data_dir.join("mock-cloudflared-shim.sh");
+        fs::write(
+            &mock_script,
+            "#!/bin/sh\nquick_svc=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--quick-service\" ]; then\n    quick_svc=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\nif [ -z \"$quick_svc\" ]; then\n  echo 'ERR missing --quick-service arg' >&2\n  exit 1\nfi\nresp=$(/usr/bin/curl --disable --noproxy '*' -sS -X POST \"$quick_svc/tunnel\")\necho \"INF | $resp |\" >&2\nsleep 5\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&mock_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _env = ScopedCloudflaredEnv::set(&mock_script);
+        let allowed_hosts = crate::mcp::RemoteHostAllowlist::default();
+        let manager =
+            crate::tunnel::TunnelManager::new(data_dir.clone(), 47123, allowed_hosts.clone());
+        manager.set_test_quick_proxy(Some(mock_proxy_url), Some(dead_upstream.clone()));
+        manager.set_test_verifier(|_endpoint| Ok(()));
+
+        let status = manager.start_cloudflare_quick().unwrap();
+        assert_eq!(
+            status.endpoint.as_deref(),
+            Some("https://shim-wired-ok.trycloudflare.com/mcp")
+        );
+        assert!(allowed_hosts.contains("shim-wired-ok.trycloudflare.com"));
+        manager.stop();
+
+        // Also verify 429 error from cloudflared is translated into the friendly Chinese message.
+        let mock_429_script = data_dir.join("mock-cloudflared-429.sh");
+        fs::write(
+            &mock_429_script,
+            "#!/bin/sh\necho '2026-12-17T15:00:00Z ERR failed to request quick Tunnel: quick tunnel provisioning failed with status 429' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&mock_429_script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&mock_429_script, &mock_script).unwrap();
+
+        let err = manager.start_cloudflare_quick().unwrap_err();
+        assert_eq!(err, CLOUDFLARE_QUICK_RATE_LIMIT_ERROR);
+
+        fs::remove_dir_all(data_dir).unwrap();
     }
 }

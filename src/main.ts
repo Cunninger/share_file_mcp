@@ -1,3 +1,4 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -180,7 +181,7 @@ const downloadUpdateButton = document.querySelector<HTMLButtonElement>("#downloa
 const MASKED_ACCESS_KEY = "••••••••••••••••••••";
 const DEMO_ACCESS_KEY = "sfmcp_live_9k3vQ8mN2xR7pL4wT6yH";
 const DEMO_UPDATE_INFO: UpdateInfo = {
-  currentVersion: "0.1.1",
+  currentVersion: "0.1.2",
   latestVersion: "0.2.0",
   hasUpdate: true,
   releaseUrl: "https://github.com/cunninger/share_file_mcp/releases/tag/v0.2.0",
@@ -212,6 +213,7 @@ let cloudflaredStatus: CloudflaredStatus = {
   managed: false,
 };
 let cloudflaredBusy = false;
+let nativeAppVersion = "0.1.2";
 let updateInfo: UpdateInfo | null = null;
 let updateCheckBusy = false;
 let updateDownloadBusy = false;
@@ -269,7 +271,7 @@ function formatCompactLocalUrl(url: string): string {
 
 function formatVersionTag(version: string): string {
   const trimmed = version.trim();
-  if (!trimmed) return "v0.1.1";
+  if (!trimmed) return "v0.1.2";
   return trimmed.startsWith("v") || trimmed.startsWith("V")
     ? `v${trimmed.slice(1)}`
     : `v${trimmed}`;
@@ -907,8 +909,8 @@ function syncCheckUpdateButton() {
 }
 
 function syncUpdateSheetView() {
-  const currentVer = formatVersionTag(updateInfo?.currentVersion ?? "0.1.1");
-  const latestVer = formatVersionTag(updateInfo?.latestVersion ?? "0.1.1");
+  const currentVer = formatVersionTag(updateInfo?.currentVersion ?? nativeAppVersion);
+  const latestVer = formatVersionTag(updateInfo?.latestVersion ?? nativeAppVersion);
   sheetUpdateTitle.textContent = `发现新版本 ${latestVer}`;
   sheetUpdateSubtitle.textContent = `当前版本 ${currentVer} · 下载后自动校验 SHA-256 并在访达中定位`;
 
@@ -939,6 +941,21 @@ function renderUpdateInfo(info: UpdateInfo) {
 
   syncCheckUpdateButton();
   syncUpdateSheetView();
+}
+
+async function syncNativeAppVersion() {
+  try {
+    const ver = (await getVersion()).trim();
+    if (!ver) return;
+    nativeAppVersion = ver;
+    if (updateInfo) {
+      updateInfo.currentVersion = ver;
+    }
+    appVersionText.textContent = formatVersionTag(ver);
+    syncUpdateSheetView();
+  } catch {
+    // keep compile-time fallback
+  }
 }
 
 async function checkAppUpdate(interactive: boolean) {
@@ -1054,6 +1071,9 @@ async function changeTunnel(
   setTunnelErrorText(null);
 
   try {
+    if (command === "start_cloudflare_quick_tunnel") {
+      showMessage("正在申请 Cloudflare 临时域名并等待 DNS 生效（首次约需 10–25 秒）…", false, true);
+    }
     const args = config !== undefined ? { config } : undefined;
     const status = await invoke<TunnelStatus>(command, args);
     renderTunnelStatus(status);
@@ -1072,6 +1092,9 @@ async function changeTunnel(
       showMessage("公网隧道已连接");
       return true;
     }
+    if (command === "start_cloudflare_quick_tunnel") {
+      showMessage("运行中", false, true);
+    }
     return false;
   } catch (error) {
     try {
@@ -1085,6 +1108,9 @@ async function changeTunnel(
       command === "start_cloudflare_named_tunnel"
     ) {
       void refreshCloudflaredStatus();
+    }
+    if (command === "start_cloudflare_quick_tunnel") {
+      showMessage("运行中", false, true);
     }
     setTunnelErrorText(String(error));
     return false;
@@ -1544,7 +1570,7 @@ function initBrowserDemoPreview() {
       ? DEMO_UPDATE_INFO
       : {
           ...DEMO_UPDATE_INFO,
-          latestVersion: "0.1.1",
+          latestVersion: "0.1.2",
           hasUpdate: false,
         },
   );
@@ -1672,6 +1698,7 @@ if (IS_BROWSER_DEMO) {
     void checkAppUpdate(false);
   }, 2000);
 
+  void syncNativeAppVersion();
   void load();
   void refreshTunnelStatus();
   void refreshCloudflareNamedConfig();
