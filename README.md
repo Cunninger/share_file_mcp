@@ -1,106 +1,167 @@
-# Share File MCP
+<p align="center">
+  <img src="src-tauri/icons/128x128@2x.png" width="84" height="84" alt="Share File MCP" />
+</p>
 
-Share File MCP 是一款驻留 macOS 菜单栏的轻量桌面应用。它在本机运行受沙箱隔离的 MCP（Model Context Protocol）文件服务，**只允许访问你明确授权的本地文件夹**，并通过一键 HTTPS 隧道让 Gemini、ChatGPT、Claude 等云端 AI 安全读写本机目录。
+<h1 align="center">Share File MCP</h1>
 
-## 安装与首次启动（macOS）
+<p align="center">
+  <strong>轻量、克制的 macOS 菜单栏文件 MCP 服务 —— 让 ChatGPT、Gemini、Claude 安全读写你明确授权的本机文件夹。</strong>
+</p>
 
-若你下载的是开源 Release 构建或本地自行构建的 `.app`（默认使用本机临时签名 Ad-hoc Signing，未附带 Apple 付费开发者公证），首次从浏览器下载并拖入 `/Applications` 后若遇到 macOS 提示“无法打开”或“已损坏”，请在终端执行一次以下命令清除下载隔离属性：
+<p align="center">
+  <a href="https://github.com/Cunninger/share_file_mcp/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.0-262523?style=flat-square" alt="Latest Release v0.1.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-macOS%20arm64%20%C2%B7%20x64-52504B?style=flat-square" alt="Platform macOS arm64 · x64" />
+  <img src="https://img.shields.io/badge/Size-~3.8%20MB-2E9E62?style=flat-square" alt="Installer Size ~3.8 MB" />
+  <img src="https://img.shields.io/badge/Stack-Tauri%20v2%20%C2%B7%20Rust-7C7972?style=flat-square" alt="Stack Tauri v2 · Rust" />
+  <a href="https://github.com/Cunninger/share_file_mcp/actions/workflows/ci.yml"><img src="https://github.com/Cunninger/share_file_mcp/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
+</p>
 
-```sh
-xattr -cr "/Applications/Share File MCP.app"
+<p align="center">
+  <a href="#下载安装">下载安装</a> ·
+  <a href="#三步接入云端-ai">三步接入云端 AI</a> ·
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#核心特性">核心特性</a> ·
+  <a href="#内置-mcp-工具">内置 MCP 工具</a> ·
+  <a href="#自备服务器">自备服务器</a> ·
+  <a href="#本地构建">本地构建</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.webp" />
+    <img src="docs/images/hero-light.webp" width="840" alt="Share File MCP 主界面预览" />
+  </picture>
+</p>
+
+## 核心特性
+
+- **目录级句柄沙箱**：基于 `cap-std` 目录句柄限定访问根目录，从底层拦截 `..` 路径穿越与符号链接越界；文件删除统一移入 macOS 废纸篓以便恢复；支持一键开启**只读保护模式**（主窗口与顶部菜单栏实时同步）。
+- **云端 AI 双模式接入**：既支持一键复制 `?secret-key=` 免密链接在 ChatGPT（`No Auth`）或 Gemini 中直接连通，也内置标准 **OAuth 2.1 + PKCE** 动态客户端注册与浏览器授权确认页，适配 Gemini、ChatGPT、Claude 并支持按客户端独立撤销会话。
+- **四种公网通道与自动重连**：无需配置路由器端口映射。应用内置 `cloudflared` 自动下载与 SHA-256 校验（免 Homebrew），提供 **Cloudflare 临时隧道**、**Cloudflare 固定域名**、**`localhost.run` 托管通道**与**自备 SSH + Caddy 服务器**；Mac 合盖休眠唤醒或网络波动断线后按指数退避（`2s → 30s`）自动恢复连接。
+- **原生轻量常驻**：安装包约 `3.8 MB`，适配亮/暗双色外观。支持登录静默自启、关闭窗口自动隐藏 Dock 图标的**纯菜单栏模式**，以及应用内版本检查与安装包 `SHA256SUMS.txt` 校验更新。
+
+## 下载安装
+
+| 适用机型 | 安装包架构 | 体积 | 下载地址 |
+| :--- | :--- | :--- | :--- |
+| **macOS Apple Silicon**（`M1` – `M4`） | `aarch64` (`.dmg`) | `3.74 MB` | [前往 GitHub Releases 下载最新版](https://github.com/Cunninger/share_file_mcp/releases/latest) |
+| **macOS Intel** | `x86_64` (`.dmg`) | `4.13 MB` | [前往 GitHub Releases 下载最新版](https://github.com/Cunninger/share_file_mcp/releases/latest) |
+
+> **首次启动提示**：开源构建默认采用本机临时签名（Ad-hoc Signing），未附带 Apple 付费开发者公证。将应用拖入 `/Applications` 后，如遇 macOS 提示“无法打开”或“已损坏”，在终端执行一次以下命令清除下载隔离属性即可正常打开：
+>
+> ```sh
+> xattr -cr "/Applications/Share File MCP.app"
+> ```
+
+## 三步接入云端 AI
+
+1. 在 **共享目录** 点击 `+ 添加文件夹` 选择允许 AI 访问的本机目录（仅允许查阅资料时，打开 **只读保护模式**）。
+2. 切换到 **远程连接**，点击 **Cloudflare 临时隧道**（或固定域名）右侧的 `连接`，等待顶部状态变为 **公网已连通**。
+3. 按平台和使用习惯任选一种授权方式接入：
+
+### 方式 A：免密链接直连（最快 · 推荐临时隧道）
+
+适合每次域名变化的临时隧道，无需走浏览器弹窗：
+
+- 点击应用顶部状态卡的 **复制免密链接**（自动在剪贴板拼接 `https://.../mcp?secret-key=<访问密钥>`，界面不暴露明文）。
+- **ChatGPT Web**：打开 `Settings → Connectors → Create`，粘贴链接，Authentication 选择 **`No Auth`** 保存即可。
+- **Gemini Web**：打开 Connected Apps / 自定义 MCP 设置，直接粘贴该免密链接即可连通。
+- 如需吊销旧链接，在 **安全与记录** 点击远程访问密钥右侧的 `重置`，此前发出的免密链接立即失效。
+
+### 方式 B：OAuth 浏览器授权（推荐固定域名长期绑定）
+
+适合 Cloudflare 固定域名或自备域名，可在应用内按客户端查看活跃会话并单独撤销：
+
+- 点击应用顶部状态卡的 **复制地址**（干净的 `https://.../mcp` 标准端点）。
+- 在 **ChatGPT**（Authentication 选 `OAuth`，支持动态注册免填 Client ID）、**Gemini** 或 **Claude Web / Claude Desktop**（`Settings → Integrations → Add Integration`）中填入该地址。
+- 在自动弹出的浏览器确认页核对已授权目录与读写权限，点击 **允许访问** 完成绑定：
+
+<p align="center">
+  <img src="docs/images/oauth-consent.webp" width="680" alt="OAuth 浏览器授权确认页" />
+</p>
+
+### 同一台 Mac 本机直连（Claude Code · Codex · Cursor）
+
+同一台电脑上的本地 CLI 或 IDE 客户端**无需开启公网隧道**，直接点击顶部状态卡右上角的本机芯片复制 `http://127.0.0.1:<端口>/mcp` 即可接入：
+
+```json
+{
+  "mcpServers": {
+    "share-file": {
+      "type": "http",
+      "url": "http://127.0.0.1:54128/mcp"
+    }
+  }
+}
 ```
 
-之后即可正常启动并常驻菜单栏。
+> 若客户端通过公网地址并使用自定义 HTTP 头鉴权，也可在 **安全与记录** 复制远程访问密钥，配置请求头 `Authorization: Bearer <访问密钥>`。
 
-## 连接云端 AI（3 步直连）
+## 界面预览
 
-启动应用后，先在 **共享目录** 添加允许 AI 访问的文件夹（如仅允许查阅资料，可开启 **只读保护模式**），再切换到 **远程连接** 开启任一 HTTPS 隧道（推荐 **Cloudflare 临时隧道** 或固定域名）。状态变为“公网已连通”后，按你使用的平台连接：
+| 远程连接（四类公网通道） | 自备服务器与隧道配置弹窗 |
+| :---: | :---: |
+| <img src="docs/images/view-tunnel.webp" width="420" alt="远程连接面板" /> | <img src="docs/images/view-sheet.webp" width="420" alt="SSH + Caddy 配置弹窗" /> |
+| 一键连接 Cloudflare 临时/固定域名、`localhost.run` 或自备节点 | 自动生成服务端 Caddyfile 反代片段，复用系统 SSH 密钥连接 |
+| **安全与记录（密钥 · OAuth · 审计）** | **通用设置（自启 · 纯菜单栏 · 更新）** |
+| <img src="docs/images/view-security.webp" width="420" alt="安全与记录面板" /> | <img src="docs/images/view-settings.webp" width="420" alt="通用设置面板" /> |
+| 钥匙串密钥轮换、OAuth 客户端单条撤销与最近 HTTP 请求日志 | 开机静默自启、隐藏 Dock 纯菜单栏驻留、内置组件与 SHA-256 更新 |
 
-### 1. Gemini Web（Connected Apps）
+## 内置 MCP 工具
 
-1. 在应用顶部地址栏点击 **复制地址**（获取 `https://.../mcp` 标准地址；也可点击 **复制免密链接** 免授权直连）。
-2. 打开 Gemini 网页端自定义 MCP / Connected Apps 设置，粘贴复制的 HTTPS 地址。
-3. 若使用标准地址，按浏览器弹窗提示点击批准授权即可；若使用免密链接可直接连通。
+所有工具调用均限制在已授权目录句柄范围内；开启**只读保护模式**后，服务端会直接拦截全部写入与变更操作。
 
-### 2. ChatGPT Web（支持 `No Auth` 免密直连 & OAuth 两种方式）
+| 工具名称 | 功能说明 | 只读模式放行 |
+| :--- | :--- | :---: |
+| `list_authorized_directories` | 列出当前已授权的所有本机根目录绝对路径 | 是 |
+| `list_directory` | 列出目录内容，支持 `max_depth`（`1`–`3` 层）递归及文件大小、修改时间元数据 | 是 |
+| `read_file` | 读取 UTF-8 文本文件，支持 `start_line` / `end_line` 按行分段读取（单次上限 `256 KiB`） | 是 |
+| `search_files` | 在已授权目录内按文件名大小写不敏感递归搜索 | 是 |
+| `grep_files` | 在已授权目录内按行搜索 UTF-8 文本内容，自动跳过二进制与超大文件 | 是 |
+| `create_file` | 创建新文本文件（目标已存在时拒绝覆盖） | 否 |
+| `write_file` | 覆写已有文本文件完整内容 | 否 |
+| `edit_file` | 精确匹配字符串片段替换，支持 `replace_all` 批量替换 | 否 |
+| `create_directory` | 在已授权目录内递归创建子目录 | 否 |
+| `copy_file` | 在已授权目录间复制普通文件（目标已存在时不覆盖） | 否 |
+| `move_path` | 在已授权目录内重命名或移动文件与文件夹（不覆盖已有目标） | 否 |
+| `delete_file` | 将已授权目录内的文件移入 macOS 废纸篓（可从废纸篓恢复） | 否 |
 
-**方式 A：`No Auth` 免密链接直连（推荐临时隧道 / 零配置快速使用）**
+## 自备服务器
 
-1. 隧道连通后，点击应用顶部的 **复制免密链接**（自动拼接 `?secret-key=<访问密钥>`，界面上不会明文暴露密钥）。
-2. 打开 ChatGPT 网页端 **Settings → Connectors → Create**（新建自定义 MCP 连接器），将链接粘贴到 MCP Server URL。
-3. Authentication（认证方式）选择 **`No Auth`** 并保存，即可立即调用文件工具。（在“安全与记录”重置密钥后，旧免密链接会立即失效。）
+除内置的 Cloudflare 隧道与 `localhost.run` 外，如果你拥有自己的云服务器和域名，也可以通过系统原生 OpenSSH 反向转发配合 Caddy 自动签发 HTTPS 证书，完全自主掌控转发链路。
 
-**方式 B：OAuth 浏览器授权（推荐固定域名长期绑定）**
+<details>
+<summary><strong>展开查看 OpenSSH + Caddy 服务端配置步骤</strong></summary>
 
-1. 点击应用顶部的 **复制地址**（干净的 `https://.../mcp` 地址）。
-2. 在 ChatGPT 新建连接器中粘贴该 URL，Authentication 选择 **OAuth**（服务端支持 OAuth 动态客户端注册，无需手动填写 Client ID / Secret）。
-3. 按浏览器跳转提示确认批准访问；授权会话可在应用“安全与记录”面板随时查看或一键撤销。
+<br />
 
-### 3. Claude Web / Claude Desktop
-
-1. 点击应用顶部的 **复制地址**（获取 `https://.../mcp`；或按需使用 **复制免密链接**）。
-2. 打开 Claude Web 或 Claude Desktop 的 **Settings → Integrations → Add Integration**，填入该 HTTPS MCP 地址。
-3. 在弹出的浏览器授权页点击批准即可完成绑定。
-
-> **本机客户端直连**：同一台 Mac 上的 Claude Code、Cursor 等本地 MCP 客户端无需开启公网隧道，直接点击应用顶部的本机地址（`http://127.0.0.1:<端口>/mcp`）即可连接。至于自定义请求头客户端，也可在“安全与记录”复制访问密钥并配置 `Authorization: Bearer <访问密钥>`。
-
-## 文件工具与只读保护
-
-MCP 服务基于 `cap-std` 目录句柄隔离，仅在已授权根目录内提供以下工具（自动拒绝越界路径与符号链接逃逸）：
-
-- **读取与检索**：`list_authorized_directories`（列出已授权根目录）、`list_directory`（支持 `max_depth` 1–3 层递归及文件大小/修改时间元数据）、`read_file`（支持 `start_line`/`end_line` 按行分段读取，单次上限 256 KiB UTF-8 安全截断）、`search_files`（按文件名搜索）、`grep_files`（全文按行搜索 UTF-8 文本，自动跳过二进制与超大文件）。
-- **写入与变更**：`create_file`（新建不覆盖）、`write_file`（覆写已有文件）、`edit_file`（精确匹配片段替换，支持 `replace_all`）、`create_directory`（递归创建子目录）、`copy_file`（在授权目录间复制文件且不覆盖已有目标）、`move_path`（重命名或跨授权目录移动）、`delete_file`（移入 macOS 废纸篓而非直接永久删除）。
-- **只读保护模式**：开启后所有 7 个写入/变更类工具会立即被服务端拦截，只保留读取与检索能力；主窗口开关与菜单栏勾选状态实时双向同步，并持久化保存在应用配置中。
-
-## HTTPS 隧道方案
-
-Mac 主动向外连接隧道边缘节点，家用或办公路由器无需做任何端口映射：
-
-### Cloudflare 隧道（零端口映射 · 免 Homebrew 自动管理）
-
-无需预先通过 Homebrew 安装 `cloudflared`：首次点击连接或在 **通用设置** 点击“一键安装”时，应用会自动从 Cloudflare 官方 GitHub Release 下载对应架构组件、校验 SHA-256 摘要并托管于应用目录（若系统已安装 `brew install cloudflared` 也会自动识别复用）。
-
-- **Cloudflare 临时隧道**：无需注册账号或配置域名，点击“连接”即可获得临时 `https://*.trycloudflare.com/mcp` 地址（重连后域名会变化，配合 **复制免密链接** 最为省心）。
-- **Cloudflare 固定域名**：在 Cloudflare Zero Trust 创建 Tunnel 并将域名指向本机服务，在应用弹窗中填入域名与 Tunnel Token。Token 以 `0600` 权限保存在本机应用目录并通过环境变量传递给 `cloudflared`（不暴露于进程命令行参数），重连后域名不变，适合长期绑定 OAuth 客户端。
-- **托管通道 · `localhost.run`**：无需安装额外工具，直接通过系统 OpenSSH 获取临时 HTTPS 地址（通道服务方可见转发流量）。
-- **休眠唤醒与网络波动自动重连**：所有隧道均由后台守护协程监控；当 Mac 休眠唤醒或网络短暂中断导致进程退出时，应用会按指数退避（2s → 30s）自动恢复连接并实时同步地址状态，也可随时点击“取消重连”。
-
-### 自备 SSH + Caddy 服务器
-
-自备服务器需运行 OpenSSH 与 Caddy，并将域名 A / AAAA 记录指向服务器（开放 22 / 80 / 443 端口，`sshd_config` 保持 `GatewayPorts no` 以确保转发端口仅绑定服务器回环地址）。在服务器 Caddyfile 中加入应用自动生成的反代片段：
+1. **准备域名与防火墙**：将域名（如 `mcp.example.com`）的 A / AAAA 记录指向你的服务器，放行 `22`、`80`、`443` 端口，并在服务器上安装 OpenSSH 与 [Caddy](https://caddyserver.com/)。
+2. **保持回环隔离**：确认服务器 `/etc/ssh/sshd_config` 保持默认的 `GatewayPorts no`，使反向转发端口仅监听在服务器 `127.0.0.1`，不直接暴露在公网网卡上。
+3. **配置 Caddy 反向代理**：在应用 **远程连接 → 自备 SSH + Caddy 服务器 → 配置...** 中填入信息，复制弹窗自动生成的 `Caddyfile` 片段写入服务器并重载 Caddy：
 
 ```caddyfile
-files.example.com {
+mcp.example.com {
     reverse_proxy 127.0.0.1:18273
 }
 ```
 
-在应用“自备 SSH + Caddy 服务器”弹窗中填写服务器地址、SSH 用户名、端口与 HTTPS 域名，应用会复用系统 SSH 密钥 / SSH Agent 建立加密反向转发，并在校验公网 HTTPS 连通后切换至就绪状态。
+4. **建立连接**：点击 **连接服务器**。应用会复用本机 `~/.ssh` 密钥或系统 SSH Agent 建立加密隧道（首次连接自动按 `accept-new` 记录主机指纹），并在校验公网 HTTPS 端点可达后切换为就绪状态。
 
-## 安全治理、通用设置与软件更新
+</details>
 
-- **OAuth 客户端与密钥治理**：访问密钥保存在 macOS 钥匙串中，轮换后旧密钥与旧免密链接立即失效；“安全与记录”面板展示所有已授权 OAuth 客户端及活跃会话数，支持单条撤销或**全部撤销**。
-- **实时访问记录**：自动记录到达本机 MCP 与 OAuth 端点的最近 HTTP 请求（时间、方法、路径与状态码），支持随时刷新与清空。
-- **开机自动启动与纯菜单栏模式**：在 **通用设置** 开启“开机自动启动”会写入 `~/Library/LaunchAgents/com.sharefilemcp.app.plist` 并以 `--background` 静默驻留启动；开启“纯菜单栏模式”后，关闭主窗口会自动隐藏程序坞（Dock）与 `Cmd+Tab` 图标（切换为 `Accessory` 模式），从菜单栏重新打开窗口时自动恢复。
-- **菜单栏后台驻留与应用内更新**：关闭主窗口不会中断 MCP 服务或远程隧道。点击顶部菜单栏图标可随时唤起主窗口、切换**只读保护模式**、**断开远程隧道**、**检查更新…** 或退出应用；发现 GitHub Release 新版本时，支持在应用内一键下载对应架构 `.dmg`、自动校验 `SHA256SUMS.txt` 并在访达中定位安装包。
+## 本地构建
 
-## 本地开发、构建与版本发布
-
-安装 Node.js、Rust 工具链与 Xcode Command Line Tools，在项目根目录执行：
+环境要求：macOS、Node.js（`>= 20`）、Rust 稳定版工具链与 Xcode Command Line Tools。
 
 ```sh
+# 安装前端依赖并启动开发热重载窗口
 npm install
 npm run tauri dev
-```
 
-构建 macOS 应用包与 DMG 镜像（输出至 `src-tauri/target/release/bundle/`）：
-
-```sh
+# 构建 Release 应用包与 DMG 安装镜像（输出至 src-tauri/target/release/bundle/）
 npm run tauri build
-```
 
-推送版本标签即可触发 GitHub Actions 自动构建 Apple Silicon（`aarch64`）与 Intel（`x64`）双架构 `.dmg`、生成 `SHA256SUMS.txt` 并发布 GitHub Release：
-
-```sh
-git tag v0.1.0 && git push origin v0.1.0
+# 运行 Rust 后端测试与静态检查
+cd src-tauri && cargo clippy --all-targets && cargo test
 ```
