@@ -56,17 +56,14 @@ MCP 服务基于 `cap-std` 目录句柄隔离，仅在已授权根目录内提�
 
 Mac 主动向外连接隧道边缘节点，家用或办公路由器无需做任何端口映射：
 
-### Cloudflare 隧道（零端口映射）
+### Cloudflare 隧道（零端口映射 · 免 Homebrew 自动管理）
 
-安装 `cloudflared` 后即可直接通过 Cloudflare 边缘网络暴露 HTTPS MCP 地址：
-
-```sh
-brew install cloudflared
-```
+无需预先通过 Homebrew 安装 `cloudflared`：首次点击连接或在 **通用设置** 点击“一键安装”时，应用会自动从 Cloudflare 官方 GitHub Release 下载对应架构组件、校验 SHA-256 摘要并托管于应用目录（若系统已安装 `brew install cloudflared` 也会自动识别复用）。
 
 - **Cloudflare 临时隧道**：无需注册账号或配置域名，点击“连接”即可获得临时 `https://*.trycloudflare.com/mcp` 地址（重连后域名会变化，配合 **复制免密链接** 最为省心）。
 - **Cloudflare 固定域名**：在 Cloudflare Zero Trust 创建 Tunnel 并将域名指向本机服务，在应用弹窗中填入域名与 Tunnel Token。Token 以 `0600` 权限保存在本机应用目录并通过环境变量传递给 `cloudflared`（不暴露于进程命令行参数），重连后域名不变，适合长期绑定 OAuth 客户端。
 - **托管通道 · `localhost.run`**：无需安装额外工具，直接通过系统 OpenSSH 获取临时 HTTPS 地址（通道服务方可见转发流量）。
+- **休眠唤醒与网络波动自动重连**：所有隧道均由后台守护协程监控；当 Mac 休眠唤醒或网络短暂中断导致进程退出时，应用会按指数退避（2s → 30s）自动恢复连接并实时同步地址状态，也可随时点击“取消重连”。
 
 ### 自备 SSH + Caddy 服务器
 
@@ -80,13 +77,14 @@ files.example.com {
 
 在应用“自备 SSH + Caddy 服务器”弹窗中填写服务器地址、SSH 用户名、端口与 HTTPS 域名，应用会复用系统 SSH 密钥 / SSH Agent 建立加密反向转发，并在校验公网 HTTPS 连通后切换至就绪状态。
 
-## 安全治理与菜单栏驻留
+## 安全治理、通用设置与软件更新
 
 - **OAuth 客户端与密钥治理**：访问密钥保存在 macOS 钥匙串中，轮换后旧密钥与旧免密链接立即失效；“安全与记录”面板展示所有已授权 OAuth 客户端及活跃会话数，支持单条撤销或**全部撤销**。
 - **实时访问记录**：自动记录到达本机 MCP 与 OAuth 端点的最近 HTTP 请求（时间、方法、路径与状态码），支持随时刷新与清空。
-- **菜单栏后台驻留**：关闭主窗口不会中断 MCP 服务或远程隧道。点击 macOS 顶部菜单栏单色图标即可随时唤起主窗口、切换**只读保护模式**、**断开远程隧道**（主窗口状态实时同步）或退出应用。
+- **开机自动启动与纯菜单栏模式**：在 **通用设置** 开启“开机自动启动”会写入 `~/Library/LaunchAgents/com.sharefilemcp.app.plist` 并以 `--background` 静默驻留启动；开启“纯菜单栏模式”后，关闭主窗口会自动隐藏程序坞（Dock）与 `Cmd+Tab` 图标（切换为 `Accessory` 模式），从菜单栏重新打开窗口时自动恢复。
+- **菜单栏后台驻留与应用内更新**：关闭主窗口不会中断 MCP 服务或远程隧道。点击顶部菜单栏图标可随时唤起主窗口、切换**只读保护模式**、**断开远程隧道**、**检查更新…** 或退出应用；发现 GitHub Release 新版本时，支持在应用内一键下载对应架构 `.dmg`、自动校验 `SHA256SUMS.txt` 并在访达中定位安装包。
 
-## 本地开发与构建
+## 本地开发、构建与版本发布
 
 安装 Node.js、Rust 工具链与 Xcode Command Line Tools，在项目根目录执行：
 
@@ -99,4 +97,10 @@ npm run tauri dev
 
 ```sh
 npm run tauri build
+```
+
+推送版本标签即可触发 GitHub Actions 自动构建 Apple Silicon（`aarch64`）与 Intel（`x64`）双架构 `.dmg`、生成 `SHA256SUMS.txt` 并发布 GitHub Release：
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
 ```

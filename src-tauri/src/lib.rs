@@ -2,7 +2,9 @@ pub mod access_key;
 pub mod folders;
 pub mod mcp;
 pub mod oauth;
+pub mod prefs;
 pub mod tunnel;
+pub mod updater;
 
 use std::sync::{
     Arc,
@@ -19,6 +21,8 @@ struct ExitState(Arc<AtomicBool>);
 struct ReadOnlyTrayItem(CheckMenuItem<tauri::Wry>);
 
 fn show_main_window(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -37,6 +41,7 @@ pub fn run() {
         .manage(ExitState(quitting))
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
+            let preferences = prefs::PreferencesManager::load(&app_data_dir)?;
             let settings_path = app_data_dir.join("settings.json");
             let authorized_directories = folders::AuthorizedDirectories::load(settings_path)?;
             let access_key = access_key::AccessKeyManager::load()?;
@@ -49,6 +54,16 @@ pub fn run() {
                 oauth.clone(),
             )?;
 
+            let tunnel_manager = tunnel::TunnelManager::new(
+                app_data_dir,
+                mcp_server.local_port(),
+                allowed_hosts,
+            );
+            let tunnel_event_handle = app.handle().clone();
+            tunnel_manager.set_status_listener(move |status| {
+                let _ = tunnel_event_handle.emit("tunnel-changed", status);
+            });
+
             let open_item = MenuItem::with_id(app, "open", "打开主窗口", true, None::<&str>)?;
             let read_only_item = CheckMenuItem::with_id(
                 app,
@@ -60,6 +75,8 @@ pub fn run() {
             )?;
             let disconnect_item =
                 MenuItem::with_id(app, "disconnect", "断开远程隧道", true, None::<&str>)?;
+            let check_update_item =
+                MenuItem::with_id(app, "check_update", "检查更新…", true, None::<&str>)?;
             let separator = PredefinedMenuItem::separator(app)?;
             let quit_item =
                 MenuItem::with_id(app, "quit", "退出 Share File MCP", true, None::<&str>)?;
@@ -69,6 +86,7 @@ pub fn run() {
                     &open_item,
                     &read_only_item,
                     &disconnect_item,
+                    &check_update_item,
                     &separator,
                     &quit_item,
                 ],
@@ -98,8 +116,16 @@ pub fn run() {
                         }
                     }
                     "disconnect" => {
-                        let status = app.state::<tunnel::TunnelManager>().stop();
-                        let _ = app.emit("tunnel-changed", status);
+                        app.state::<tunnel::TunnelManager>().stop();
+                    }
+                    "check_update" => {
+                        show_main_window(app);
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if let Ok(info) = updater::check_for_update(env!("CARGO_PKG_VERSION")) {
+                                let _ = handle.emit("update-checked", info);
+                            }
+                        });
                     }
                     "quit" => {
                         app.state::<ExitState>().0.store(true, Ordering::SeqCst);
@@ -111,12 +137,21 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            if prefs::PreferencesManager::launched_in_background() {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                if preferences.get().hide_dock_on_close {
+                    #[cfg(target_os = "macos")]
+                    let _ = app
+                        .handle()
+                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
+            }
+
             app.manage(ReadOnlyTrayItem(read_only_item));
-            app.manage(tunnel::TunnelManager::new(
-                app_data_dir,
-                mcp_server.local_port(),
-                allowed_hosts,
-            ));
+            app.manage(preferences);
+            app.manage(tunnel_manager);
             app.manage(mcp_server);
             app.manage(oauth);
             app.manage(access_key);
@@ -129,6 +164,17 @@ pub fn run() {
             {
                 api.prevent_close();
                 let _ = window.hide();
+                if window
+                    .app_handle()
+                    .state::<prefs::PreferencesManager>()
+                    .get()
+                    .hide_dock_on_close
+                {
+                    #[cfg(target_os = "macos")]
+                    let _ = window
+                        .app_handle()
+                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -141,6 +187,8 @@ pub fn run() {
             get_read_only_mode,
             set_read_only_mode,
             get_tunnel_status,
+            get_cloudflared_status,
+            install_cloudflared,
             get_self_hosted_tunnel_config,
             start_hosted_tunnel,
             start_self_hosted_tunnel,
@@ -152,7 +200,12 @@ pub fn run() {
             revoke_oauth_client,
             revoke_all_oauth_clients,
             get_request_logs,
-            clear_request_logs
+            clear_request_logs,
+            get_app_preferences,
+            set_launch_at_login,
+            set_hide_dock_on_close,
+            check_app_update,
+            download_app_update
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tauri application");
@@ -332,4 +385,92 @@ fn get_request_logs(
 #[tauri::command]
 fn clear_request_logs(state: State<'_, mcp::McpServerState>) -> Result<(), String> {
     state.clear_request_logs().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_cloudflared_status(state: State<'_, tunnel::TunnelManager>) -> tunnel::CloudflaredStatus {
+    state.cloudflared_status()
+}
+
+#[tauri::command]
+async fn install_cloudflared(
+    state: State<'_, tunnel::TunnelManager>,
+) -> Result<tunnel::CloudflaredStatus, String> {
+    let manager = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || manager.install_cloudflared())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn get_app_preferences(state: State<'_, prefs::PreferencesManager>) -> prefs::AppPreferences {
+    state.get()
+}
+
+#[tauri::command]
+fn set_launch_at_login(
+    enabled: bool,
+    app: tauri::AppHandle,
+    state: State<'_, prefs::PreferencesManager>,
+) -> Result<prefs::AppPreferences, String> {
+    let updated = state.set_launch_at_login(enabled)?;
+    let _ = app.emit("preferences-changed", updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn set_hide_dock_on_close(
+    enabled: bool,
+    app: tauri::AppHandle,
+    state: State<'_, prefs::PreferencesManager>,
+) -> Result<prefs::AppPreferences, String> {
+    let updated = state.set_hide_dock_on_close(enabled)?;
+    #[cfg(target_os = "macos")]
+    if let Some(window) = app.get_webview_window("main")
+        && !window.is_visible().unwrap_or(true)
+    {
+        let policy = if enabled {
+            tauri::ActivationPolicy::Accessory
+        } else {
+            tauri::ActivationPolicy::Regular
+        };
+        let _ = app.set_activation_policy(policy);
+    }
+    let _ = app.emit("preferences-changed", updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn check_app_update() -> Result<updater::UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(|| updater::check_for_update(env!("CARGO_PKG_VERSION")))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn download_app_update(
+    asset_url: String,
+    asset_name: String,
+    sha256_url: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<updater::UpdateDownloadResult, String> {
+    let downloads_dir = app
+        .path()
+        .download_dir()
+        .ok()
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join("Downloads"))
+        })
+        .ok_or_else(|| "无法确定下载目录".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::download_update(
+            &asset_url,
+            &asset_name,
+            sha256_url.as_deref(),
+            &downloads_dir,
+            true,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

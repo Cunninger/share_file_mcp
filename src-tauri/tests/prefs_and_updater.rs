@@ -1,7 +1,4 @@
-#[path = "../src/prefs.rs"]
-mod prefs;
-#[path = "../src/updater.rs"]
-mod updater;
+use share_file_mcp_lib::{prefs, updater};
 
 use std::{
     cmp::Ordering,
@@ -443,7 +440,9 @@ fn dmg_arch_selection_and_file_fixture_update_flow_with_sha256_verification() {
         .expect("equal version check");
     assert!(!up_to_date.has_update);
 
-    // 2. Valid SHA-256 verified download succeeds
+    // 2. Valid SHA-256 verified download succeeds (enable file:// test hook under ENV_LOCK)
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _allow_file = ScopedEnvVar::set(ALLOW_FILE_URL_ENV, "1");
     let dl_result = download_update(
         info.asset_url.as_deref().unwrap(),
         info.asset_name.as_deref().unwrap(),
