@@ -27,6 +27,7 @@ use url::Url;
 const ACCESS_TOKEN_LIFETIME: u64 = 3600;
 const REFRESH_TOKEN_LIFETIME: u64 = 10 * 365 * 24 * 60 * 60;
 const AUTHORIZATION_CODE_LIFETIME: u64 = 300;
+const COMPLETED_CONSENT_LIFETIME: u64 = 30;
 const OAUTH_DATABASE: &str = "oauth.json";
 const SETTINGS_FILE: &str = "settings.json";
 const CONSENT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'";
@@ -58,6 +59,8 @@ struct OAuthData {
     #[serde(skip)]
     pending_consents: HashMap<String, AuthorizationRequest>,
     #[serde(skip)]
+    completed_consents: HashMap<String, CompletedConsent>,
+    #[serde(skip)]
     access_tokens: HashMap<String, AccessGrant>,
 }
 
@@ -88,6 +91,13 @@ struct AuthorizationRequest {
 
 struct AuthorizationCode {
     request: AuthorizationRequest,
+    expires_at: u64,
+}
+
+struct CompletedConsent {
+    client_id: String,
+    decision: String,
+    redirect_to: String,
     expires_at: u64,
 }
 
@@ -306,10 +316,14 @@ impl OAuthManager {
         let consents_before = data.pending_consents.len();
         data.pending_consents
             .retain(|_, req| req.client_id != client_id);
+        let completed_before = data.completed_consents.len();
+        data.completed_consents
+            .retain(|_, entry| entry.client_id != client_id);
 
         let transient_removed = data.access_tokens.len() != access_before
             || data.authorization_codes.len() != codes_before
-            || data.pending_consents.len() != consents_before;
+            || data.pending_consents.len() != consents_before
+            || data.completed_consents.len() != completed_before;
 
         Ok(persistent_removed || transient_removed)
     }
@@ -332,6 +346,7 @@ impl OAuthManager {
         data.access_tokens.clear();
         data.authorization_codes.clear();
         data.pending_consents.clear();
+        data.completed_consents.clear();
 
         Ok(removed)
     }
@@ -522,6 +537,7 @@ pub async fn authorize_get(
         folder_names: &folder_settings.folder_basenames(),
         read_only: folder_settings.read_only,
     };
+    let csp_header = consent_csp_for_redirect(&request.redirect_uri);
     let consent_id = random_token();
     manager.data.lock().unwrap().pending_consents.insert(
         consent_id.clone(),
@@ -535,9 +551,9 @@ pub async fn authorize_get(
     );
     (
         [
-            (axum::http::header::CACHE_CONTROL, "no-store"),
-            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
-            (axum::http::header::CONTENT_SECURITY_POLICY, CONSENT_CSP),
+            (axum::http::header::CACHE_CONTROL, "no-store".to_owned()),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY".to_owned()),
+            (axum::http::header::CONTENT_SECURITY_POLICY, csp_header),
         ],
         Html(consent_page(&consent_context, &consent_id)),
     )
@@ -549,18 +565,25 @@ pub async fn authorize_post(
     headers: HeaderMap,
     Form(form): Form<ConsentForm>,
 ) -> Response {
-    let Some(request) = manager
-        .data
-        .lock()
-        .unwrap()
-        .pending_consents
-        .remove(&form.consent_id)
-    else {
-        return oauth_error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Authorization request expired",
-        );
+    let current_now = now();
+    let request = {
+        let mut data = manager.data.lock().unwrap();
+        data.completed_consents
+            .retain(|_, entry| entry.expires_at > current_now);
+        if let Some(request) = data.pending_consents.remove(&form.consent_id) {
+            request
+        } else if let Some(completed) = data.completed_consents.get(&form.consent_id)
+            && completed.expires_at > current_now
+            && completed.decision == form.decision
+        {
+            return Redirect::to(&completed.redirect_to).into_response();
+        } else {
+            return oauth_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Authorization request expired",
+            );
+        }
     };
     let mut callback = match Url::parse(&request.redirect_uri) {
         Ok(callback) => callback,
@@ -583,16 +606,23 @@ pub async fn authorize_post(
                 pairs.append_pair("iss", iss);
             }
         }
-        return Redirect::to(callback.as_str()).into_response();
+        let redirect_to = callback.to_string();
+        let mut data = manager.data.lock().unwrap();
+        let now_ts = now();
+        data.completed_consents
+            .retain(|_, entry| entry.expires_at > now_ts);
+        data.completed_consents.insert(
+            form.consent_id,
+            CompletedConsent {
+                client_id: request.client_id,
+                decision: form.decision,
+                redirect_to: redirect_to.clone(),
+                expires_at: now_ts + COMPLETED_CONSENT_LIFETIME,
+            },
+        );
+        return Redirect::to(&redirect_to).into_response();
     }
     let code = random_token();
-    manager.data.lock().unwrap().authorization_codes.insert(
-        code.clone(),
-        AuthorizationCode {
-            request: request.clone(),
-            expires_at: now() + AUTHORIZATION_CODE_LIFETIME,
-        },
-    );
     {
         let mut pairs = callback.query_pairs_mut();
         pairs
@@ -602,7 +632,46 @@ pub async fn authorize_post(
             pairs.append_pair("iss", iss);
         }
     }
-    Redirect::to(callback.as_str()).into_response()
+    let redirect_to = callback.to_string();
+    {
+        let mut data = manager.data.lock().unwrap();
+        let now_ts = now();
+        data.authorization_codes.insert(
+            code,
+            AuthorizationCode {
+                request: request.clone(),
+                expires_at: now_ts + AUTHORIZATION_CODE_LIFETIME,
+            },
+        );
+        data.completed_consents
+            .retain(|_, entry| entry.expires_at > now_ts);
+        data.completed_consents.insert(
+            form.consent_id,
+            CompletedConsent {
+                client_id: request.client_id,
+                decision: form.decision,
+                redirect_to: redirect_to.clone(),
+                expires_at: now_ts + COMPLETED_CONSENT_LIFETIME,
+            },
+        );
+    }
+    Redirect::to(&redirect_to).into_response()
+}
+
+fn consent_csp_for_redirect(redirect_uri: &str) -> String {
+    let Ok(parsed) = Url::parse(redirect_uri) else {
+        return CONSENT_CSP.to_owned();
+    };
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null"
+        || origin.is_empty()
+        || origin
+            .chars()
+            .any(|ch| ch == ';' || ch.is_whitespace() || ch.is_control())
+    {
+        return CONSENT_CSP.to_owned();
+    }
+    format!("{CONSENT_CSP} {origin}")
 }
 
 pub async fn token(
@@ -1505,6 +1574,7 @@ mod tests {
                 },
             )]),
             pending_consents: HashMap::new(),
+            completed_consents: HashMap::new(),
             access_tokens: HashMap::new(),
         };
         let exchange_form = TokenForm {
@@ -1892,5 +1962,41 @@ mod tests {
         assert_eq!(reloaded.revoke_all_clients().unwrap(), 0);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn consent_csp_includes_validated_callback_origin_or_falls_back() {
+        assert_eq!(
+            super::consent_csp_for_redirect(
+                "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp"
+            ),
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://oauth-redirect.googleusercontent.com"
+        );
+        assert_eq!(
+            super::consent_csp_for_redirect(
+                "https://chatgpt.com/connector_platform_oauth_redirect"
+            ),
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com"
+        );
+        assert_eq!(
+            super::consent_csp_for_redirect("https://claude.ai/api/mcp/auth_callback"),
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://claude.ai"
+        );
+        assert_eq!(
+            super::consent_csp_for_redirect("http://127.0.0.1:6274/oauth/callback"),
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' http://127.0.0.1:6274"
+        );
+        assert_eq!(
+            super::consent_csp_for_redirect("http://[::1]:6274/oauth/callback"),
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' http://[::1]:6274"
+        );
+        assert_eq!(
+            super::consent_csp_for_redirect("not a url"),
+            super::CONSENT_CSP
+        );
+        assert_eq!(
+            super::consent_csp_for_redirect("data:text/html,hi"),
+            super::CONSENT_CSP
+        );
     }
 }

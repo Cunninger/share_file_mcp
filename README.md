@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Cunninger/share_file_mcp/releases/latest"><img src="https://img.shields.io/badge/Release-v0.2.0-262523?style=flat-square" alt="Latest Release v0.2.0" /></a>
+  <a href="https://github.com/Cunninger/share_file_mcp/releases/latest"><img src="https://img.shields.io/badge/Release-v0.2.1-262523?style=flat-square" alt="Latest Release v0.2.1" /></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20%C2%B7%20Windows-52504B?style=flat-square" alt="Platform macOS · Windows" />
   <img src="https://img.shields.io/badge/Size-~3.5%20MB-2E9E62?style=flat-square" alt="Installer Size ~3.5 MB" />
   <img src="https://img.shields.io/badge/Stack-Tauri%20v2%20%C2%B7%20Rust-7C7972?style=flat-square" alt="Stack Tauri v2 · Rust" />

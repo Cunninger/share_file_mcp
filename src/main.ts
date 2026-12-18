@@ -192,7 +192,7 @@ const downloadUpdateButton = document.querySelector<HTMLButtonElement>("#downloa
 const MASKED_ACCESS_KEY = "••••••••••••••••••••";
 const DEMO_ACCESS_KEY = "sfmcp_live_9k3vQ8mN2xR7pL4wT6yH";
 const DEMO_UPDATE_INFO: UpdateInfo = {
-  currentVersion: "0.2.0",
+  currentVersion: "0.2.1",
   latestVersion: "0.3.0",
   hasUpdate: true,
   releaseUrl: "https://github.com/cunninger/share_file_mcp/releases/tag/v0.3.0",
@@ -227,7 +227,7 @@ let cloudflaredStatus: CloudflaredStatus = {
   managed: false,
 };
 let cloudflaredBusy = false;
-let nativeAppVersion = "0.2.0";
+let nativeAppVersion = "0.2.1";
 let updateInfo: UpdateInfo | null = null;
 let updateCheckBusy = false;
 let updateDownloadBusy = false;
@@ -285,7 +285,7 @@ function formatCompactLocalUrl(url: string): string {
 
 function formatVersionTag(version: string): string {
   const trimmed = version.trim();
-  if (!trimmed) return "v0.2.0";
+  if (!trimmed) return "v0.2.1";
   return trimmed.startsWith("v") || trimmed.startsWith("V")
     ? `v${trimmed.slice(1)}`
     : `v${trimmed}`;
@@ -1643,7 +1643,7 @@ function initBrowserDemoPreview() {
       ? DEMO_UPDATE_INFO
       : {
           ...DEMO_UPDATE_INFO,
-          latestVersion: "0.2.0",
+          latestVersion: "0.2.1",
           hasUpdate: false,
         },
   );

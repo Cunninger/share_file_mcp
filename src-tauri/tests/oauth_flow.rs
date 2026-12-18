@@ -183,6 +183,12 @@ async fn gemini_oauth_discovery_dcr_basic_auth_pkce_mcp_refresh_revoke_and_redac
         .append_pair("resource", &mcp_url);
     let (consent_headers, consent_html) = curl(&[authorize_url.as_str()]);
     assert!(consent_headers.starts_with("HTTP/1.1 200"));
+    assert!(
+        consent_headers.to_ascii_lowercase().contains(
+            "content-security-policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://oauth-redirect.googleusercontent.com"
+        ),
+        "consent CSP must allow callback origin: {consent_headers}"
+    );
     let consent_id = consent_html
         .split("name=\"consent_id\" value=\"")
         .nth(1)
@@ -208,6 +214,47 @@ async fn gemini_oauth_discovery_dcr_basic_auth_pkce_mcp_refresh_revoke_and_redac
                 .map(|(_, value)| value.trim())
         })
         .expect("redirect Location header must be present");
+
+    // Accidental double-submit of the same consent_id & decision within 30s returns the same 303 redirect.
+    let (dup_approve_headers, _) = curl(&[
+        "-X",
+        "POST",
+        "-d",
+        &format!("consent_id={consent_id}&decision=approve"),
+        &format!("{base}/oauth/authorize"),
+    ]);
+    assert!(
+        dup_approve_headers.starts_with("HTTP/1.1 303"),
+        "duplicate submit should return 303: {dup_approve_headers}"
+    );
+    let dup_location = dup_approve_headers
+        .lines()
+        .find_map(|line| {
+            line.split_once(':')
+                .filter(|(name, _)| name.eq_ignore_ascii_case("location"))
+                .map(|(_, value)| value.trim())
+        })
+        .expect("duplicate redirect Location header must be present");
+    assert_eq!(dup_location, location);
+
+    // Unknown consent_id still returns 400 Authorization request expired.
+    let (unknown_headers, unknown_body) = curl(&[
+        "-X",
+        "POST",
+        "-d",
+        "consent_id=unknown-consent-id&decision=approve",
+        &format!("{base}/oauth/authorize"),
+    ]);
+    assert!(
+        unknown_headers.starts_with("HTTP/1.1 400"),
+        "expected 400 for unknown consent_id: {unknown_headers}"
+    );
+    let unknown_err: Value = serde_json::from_str(&unknown_body).unwrap();
+    assert_eq!(unknown_err["error"], "invalid_request");
+    assert_eq!(
+        unknown_err["error_description"],
+        "Authorization request expired"
+    );
     let callback = Url::parse(location).unwrap();
     let code = callback
         .query_pairs()
@@ -1050,11 +1097,16 @@ async fn multi_cloud_chatgpt_claude_vertex_loopback_oidc_rfc9207_scope_and_sumi_
         let lower_headers = consent_headers.to_ascii_lowercase();
         assert!(lower_headers.contains("cache-control: no-store"));
         assert!(lower_headers.contains("x-frame-options: deny"));
+        let expected_origin = Url::parse(case.redirect_uri)
+            .unwrap()
+            .origin()
+            .ascii_serialization();
+        let expected_csp = format!(
+            "content-security-policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {expected_origin}"
+        );
         assert!(
-            lower_headers.contains(
-                "content-security-policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
-            ),
-            "missing strict CSP header: {consent_headers}"
+            lower_headers.contains(&expected_csp),
+            "missing strict CSP header with callback origin ({expected_csp}): {consent_headers}"
         );
 
         // Verify Tw93 Sumi consent page transparency details.
